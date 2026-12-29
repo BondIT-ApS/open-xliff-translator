@@ -245,8 +245,13 @@ can never reach an application response.
 ### Runtime vs Development Dependencies
 
 `requirements.txt` is **runtime only** — it is exactly what the Docker image
-installs. Test, lint and security tooling (pytest, pylint, safety, bandit) lives
+installs. Test, lint and security tooling (pytest, pylint, bandit) lives
 in `requirements-dev.txt`, which includes the runtime set via `-r`.
+
+Safety CLI is the exception: it is **not** in `requirements-dev.txt`. Its latest
+release pins `filelock<4.0`, and all of filelock 3.x is vulnerable (fixed in 4.x),
+so listing it held the dev tree on a vulnerable filelock (#166). CI installs it
+with `pipx install safety` in its own venv; do the same locally.
 
 Never add tooling to `requirements.txt`. It previously held all of it, so the
 production image shipped pytest, pylint, safety and their transitive

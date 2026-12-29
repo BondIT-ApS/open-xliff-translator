@@ -7,7 +7,12 @@ pytest-cov==7.1.0
 pytest-asyncio==1.5.0
 
 # Development dependencies
-pylint==4.1.4
-safety==3.8.1
-nltk==3.10.4  # Pin to fix CVE-2025-14009 (Zip Slip) - transitive dep via safety
+pylint==4.2.1
 bandit==1.9.4
+
+# Safety CLI is deliberately NOT listed here. safety 3.8.1 (latest) pins
+# filelock<4.0, and every filelock 3.x carries the 2026 OSV/GHSA advisories
+# (fixed only in 4.x) -- so listing it froze the whole dev tree on a vulnerable
+# filelock. CI installs it in an isolated environment with `pipx install safety`;
+# locally do the same. `safety scan` audits the requirements files, not the
+# environment it runs from, so isolating it changes nothing about the scan.
