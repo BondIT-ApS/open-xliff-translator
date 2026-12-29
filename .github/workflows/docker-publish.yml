@@ -131,7 +131,7 @@ jobs:
 
           # Run safety scan and capture output
           safety scan --output json > safety-report.json 2>&1 || true
-          safety scan --output text > safety-report.txt 2>&1 || true
+          safety scan --output screen > safety-report.txt 2>&1 || true
 
           # Add summary to GitHub Actions
           if [ -f safety-report.txt ]; then
