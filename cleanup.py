@@ -1,16 +1,20 @@
-"""Retention cleanup: prunes aged upload/processed files and finished job entries.
+"""Retention cleanup: prunes aged upload/processed files, finished job entries
+and download-history rows.
 
-Nothing in the app removes what it creates, so both the two file folders and the
-in-memory job store grow for the lifetime of the container. This module sweeps
-both on a periodic asyncio task owned by the FastAPI lifespan — no scheduler
-dependency and no extra container.
+Nothing in the app removes what it creates, so the two file folders, the
+in-memory job store and the history table grow for the lifetime of the
+container. This module sweeps all three on a periodic asyncio task owned by the
+FastAPI lifespan — no scheduler dependency and no extra container.
 """
 import asyncio
 import logging
 import os
+import sqlite3
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
+import db
 from settings import settings
 from translation import is_job_id, jobs
 
@@ -91,6 +95,35 @@ def cleanup_files(retention_days: Optional[float] = None) -> int:
     )
 
 
+def cleanup_history(retention_days: Optional[float] = None) -> int:
+    """Delete download-history rows created before the retention window (#191).
+
+    A row past the window can only ever show as expired, because the file it
+    points at has been swept by cleanup_files. Keeping it just grows the table.
+    """
+    # Referenced as db.connection, never from-imported: it is None until the
+    # lifespan opens it, and tests swap it out.
+    conn = db.connection
+    if conn is None:
+        logger.debug("Cleanup: database not started, skipping history pruning")
+        return 0
+
+    # history.py stamps created_at with datetime.now(timezone.utc).isoformat(),
+    # so a cutoff formatted the same way compares correctly as text.
+    cutoff = datetime.fromtimestamp(_retention_cutoff(retention_days), timezone.utc).isoformat()
+    try:
+        removed = conn.execute("DELETE FROM translations WHERE created_at < ?", (cutoff,)).rowcount
+        conn.commit()
+    except sqlite3.Error as e:
+        # A locked or broken database must never abort the file and job sweep.
+        logger.warning("Cleanup: could not prune download history: %s", e)
+        return 0
+
+    if removed:
+        logger.info("Cleanup: pruned %d expired download-history row(s)", removed)
+    return removed
+
+
 def _is_evictable(
     job_id: str, job: Dict[str, Any], now: float, grace_seconds: float, cutoff: float
 ) -> bool:
@@ -149,14 +182,16 @@ def cleanup_jobs(
 
 
 def run_cleanup() -> Tuple[int, int]:
-    """Run one full pass over files and jobs. Returns (files removed, jobs evicted)."""
+    """Run one full pass over files, jobs and history. Returns (files removed, jobs evicted)."""
     files_removed = cleanup_files()
     jobs_evicted = cleanup_jobs()
+    history_pruned = cleanup_history()
     logger.info(
-        "Cleanup pass complete: %d file(s) removed, %d job entries evicted "
-        "(retention %s day(s), %d job(s) still tracked)",
+        "Cleanup pass complete: %d file(s) removed, %d job entries evicted, "
+        "%d history row(s) pruned (retention %s day(s), %d job(s) still tracked)",
         files_removed,
         jobs_evicted,
+        history_pruned,
         settings.file_retention_days,
         len(jobs),
     )

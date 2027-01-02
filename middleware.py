@@ -14,18 +14,28 @@ Implements two related concerns that both live in front of every request:
   ``/health`` entirely so the Docker healthcheck can never throttle itself into
   an unhealthy container.
 
-Both are registered by a single call to :func:`install_middleware`.
+* **Issue #185 - cross-site request guard.** ``CrossSiteRequestGuardMiddleware``
+  refuses state-changing requests that a browser sends on behalf of another
+  site. See that class for the exact rules.
 
-CSRF protection is deliberately **not** implemented: the app has no cookies, no
-sessions and no authentication, so there is no ambient authority for a
-cross-site request to abuse. See issue #147.
+All are registered by a single call to :func:`install_middleware`.
+
+Issue #147 originally ruled CSRF protection out because the app had no cookies
+and nothing to mutate. Both premises have since lapsed: download history (#28)
+issues an anonymous session cookie, and the vocabulary endpoints (#142) mutate
+shared state -- a plain cross-site ``multipart/form-data`` POST could replace
+the whole vocabulary. Rather than tokens (which would need server-side state or
+a double-submit cookie plus JS plumbing for every form), the guard relies on the
+fetch-metadata and ``Origin`` headers that browsers attach and pages cannot
+forge. See issue #185.
 """
 from __future__ import annotations
 
 import logging
 import math
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from limits import RateLimitItem, parse_many
 from limits.strategies import RateLimiter
@@ -146,6 +156,116 @@ class SecurityHeadersMiddleware:
 
 
 # ---------------------------------------------------------------------------
+# Cross-site request guard (issue #185)
+# ---------------------------------------------------------------------------
+
+#: Methods that never change state and are therefore never guarded. Every other
+#: method (POST, PUT, PATCH, DELETE, ...) is treated as unsafe.
+SAFE_METHODS: Tuple[str, ...] = ("GET", "HEAD", "OPTIONS")
+
+#: ``Sec-Fetch-Site`` values that may change state. ``same-origin`` is the app's
+#: own UI; ``none`` is a user-initiated navigation (address bar, bookmark), which
+#: no other site can trigger. ``same-site`` is deliberately **refused**: it
+#: means a different origin on the same registrable domain (a sibling
+#: subdomain, or another port), and trusting it would hand write access to
+#: every other app under the same domain.
+ALLOWED_FETCH_SITES: Tuple[str, ...] = ("same-origin", "none")
+
+_DEFAULT_PORTS: Dict[str, int] = {"http": 80, "https": 443}
+
+
+def _origin_matches_host(origin: str, host: Optional[str]) -> bool:
+    """
+    True when ``origin`` names the same host and port the request was sent to.
+
+    Compared on hostname (case-insensitive) and effective port, so an explicit
+    default port (``:443`` / ``:80``) on either side matches its omission. The
+    scheme is taken from ``Origin``: the ``Host`` header carries none, and
+    behind a TLS-terminating proxy the app itself only ever sees ``http``.
+    ``Origin: null`` and anything unparsable never match.
+    """
+    if not host:
+        return False
+    try:
+        parsed_origin = urlsplit(origin)
+        parsed_host = urlsplit(f"//{host}")
+        scheme = parsed_origin.scheme.lower()
+        default_port = _DEFAULT_PORTS.get(scheme)
+        origin_port = parsed_origin.port or default_port
+        host_port = parsed_host.port or default_port
+    except ValueError:
+        return False
+    if default_port is None or not parsed_origin.hostname:
+        return False
+    return parsed_origin.hostname == parsed_host.hostname and origin_port == host_port
+
+
+def is_cross_site_request(method: str, headers: Mapping[str, str]) -> bool:
+    """
+    Decide whether an unsafe request was sent on behalf of another site.
+
+    ``headers`` must be keyed by lower-case names. In order:
+
+    1. Safe methods are never cross-site for our purposes.
+    2. ``Sec-Fetch-Site``, when present, is authoritative. Browsers set it and
+       page scripts cannot (it is a forbidden header), and it is unaffected by
+       any proxy rewriting ``Host``. Only :data:`ALLOWED_FETCH_SITES` pass.
+    3. Without it (older browsers), an ``Origin`` must match the ``Host`` the
+       request was sent to.
+    4. With neither header the request did not come from a browser page --
+       curl, scripts, the test client -- and is allowed. Such callers can set
+       any header they like, so there is nothing to defend against there.
+    """
+    if method.upper() in SAFE_METHODS:
+        return False
+    fetch_site = headers.get("sec-fetch-site")
+    if fetch_site is not None:
+        return fetch_site.strip().lower() not in ALLOWED_FETCH_SITES
+    origin = headers.get("origin")
+    if origin is not None:
+        return not _origin_matches_host(origin.strip(), headers.get("host"))
+    return False
+
+
+class CrossSiteRequestGuardMiddleware:
+    """
+    Pure ASGI middleware that answers ``403`` to cross-site unsafe requests.
+
+    Applies app-wide, so any mutating endpoint added later is covered without
+    opting in. Deployment note: the ``Origin`` fallback compares against the
+    ``Host`` header as received, so a reverse proxy must preserve it (Caddy does
+    by default). Browsers that send ``Sec-Fetch-Site`` -- all current ones --
+    never reach that fallback.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        if is_cross_site_request(request.method, request.headers):
+            logger.warning(
+                "Blocked cross-site %s %s (Sec-Fetch-Site=%s, Origin=%s)",
+                request.method,
+                request.url.path,
+                request.headers.get("sec-fetch-site"),
+                request.headers.get("origin"),
+            )
+            response = JSONResponse(
+                status_code=403,
+                content={"detail": "Cross-site request blocked"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+# ---------------------------------------------------------------------------
 # Rate limiting (issue #146)
 # ---------------------------------------------------------------------------
 
@@ -159,27 +279,24 @@ UPLOAD_PATH = "/upload"
 
 def client_identifier(request: Request) -> str:
     """
-    Resolve the rate-limit key for a request.
+    Resolve the rate-limit key for a request: the resolved client address.
 
-    **Deployment assumption:** by default the peer address of the socket is
-    used, i.e. the app is assumed to be reached directly or through a proxy that
-    preserves the peer address. ``X-Forwarded-For`` is client-supplied and
-    trivially spoofed, so honouring it on a directly exposed deployment would
-    let any caller bypass the limit by varying the header. Set
-    ``RATE_LIMIT_TRUST_FORWARDED_FOR=true`` only when a reverse proxy you
-    control sets that header -- without it, every request behind such a proxy
-    shares one key and the limit becomes global.
+    Proxy headers are handled **once, by uvicorn**, not here (issue #187).
+    uvicorn's ``ProxyHeadersMiddleware`` rewrites ``request.client`` from
+    ``X-Forwarded-For`` only when the connecting peer is listed in
+    ``FORWARDED_ALLOW_IPS``, and then takes the rightmost *untrusted* hop --
+    the address the trusted proxy itself saw. A client-supplied leftmost entry
+    therefore never becomes the key, and a peer that is not a trusted proxy is
+    keyed on its socket address whatever headers it sends.
 
-    slowapi ships ``get_ipaddr()`` for this, but it looks the header up as
-    ``X_FORWARDED_FOR`` (underscores), which never matches the real
-    ``X-Forwarded-For``, so the lookup is done here instead.
+    Behind Caddy, set ``FORWARDED_ALLOW_IPS`` to the address Caddy connects
+    from; without it every request shares Caddy's address and one bucket.
+
+    This previously parsed ``X-Forwarded-For`` itself when
+    ``RATE_LIMIT_TRUST_FORWARDED_FOR`` was set and trusted the leftmost entry,
+    which any client can forge. That flag is deprecated and ignored; see
+    :func:`install_middleware`.
     """
-    if settings.rate_limit_trust_forwarded_for:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            first_hop = forwarded.split(",")[0].strip()
-            if first_hop:
-                return first_hop
     return get_remote_address(request)
 
 
@@ -319,7 +436,15 @@ def install_middleware(app) -> Limiter:
         default_limit=settings.rate_limit_default,
         upload_limit=settings.rate_limit_upload,
     )
+    # Inside the header middleware, so a 403 still carries the security headers.
+    app.add_middleware(CrossSiteRequestGuardMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
+    if settings.rate_limit_trust_forwarded_for:
+        logger.warning(
+            "RATE_LIMIT_TRUST_FORWARDED_FOR is deprecated and ignored: it trusted a "
+            "client-supplied X-Forwarded-For entry. Set FORWARDED_ALLOW_IPS to your "
+            "reverse proxy's address instead so uvicorn resolves the real client."
+        )
     logger.info(
         "Middleware installed (rate limiting %s: %s default, %s on %s; %s exempt)",
         "enabled" if settings.rate_limit_enabled else "disabled",

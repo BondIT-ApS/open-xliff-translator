@@ -13,6 +13,7 @@ import defusedxml.ElementTree as DET
 from fastapi import HTTPException
 
 import db
+import errors
 import glossary
 from settings import settings
 
@@ -45,6 +46,44 @@ def finish_job(job_id: str, status: str) -> None:
         return
     job["status"] = status
     job["finished_at"] = time.time()
+
+
+# Statuses that still hold a job slot (issue #186).
+ACTIVE_JOB_STATUSES = frozenset({"pending", "running", "cancelling"})
+
+# How long a caller turned away by the job cap is told to wait.
+JOB_CAPACITY_RETRY_AFTER_SECONDS = 30
+
+
+def active_job_count() -> int:
+    """
+    Count jobs still holding a slot.
+
+    A finished task never does, whatever its status says: a job cancelled
+    before its coroutine ever ran is left at "cancelling" for good, and must
+    not keep a slot forever.
+    """
+    count = 0
+    for job in jobs.values():
+        task = job.get("task")
+        if job.get("status") in ACTIVE_JOB_STATUSES and not (task is not None and task.done()):
+            count += 1
+    return count
+
+
+def ensure_job_capacity() -> None:
+    """Raise 429 when ``max_concurrent_jobs`` jobs are already running."""
+    limit = settings.max_concurrent_jobs
+    if active_job_count() >= limit:
+        logger.warning("Rejecting upload: %d translation jobs already running", limit)
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Too many translation jobs are running (limit {limit}). "
+                "Try again when one has finished."
+            ),
+            headers={"Retry-After": str(JOB_CAPACITY_RETRY_AFTER_SECONDS)},
+        )
 
 
 async def startup_http_client() -> None:
@@ -118,6 +157,13 @@ def mask_placeholders(text: str) -> tuple[str, list[str]]:
 _SENTINEL_PATTERN = re.compile(r"<\s*/?\s*x\d+\s*/?>", re.IGNORECASE)
 
 
+# One opening (or self-closing) tag, plus an immediately following closing tag
+# of the same index if there is one.
+_RESTORE_PATTERN = re.compile(
+    r"<\s*x(\d+)\s*/?>(?:\s*<\s*/\s*x\1\s*>)?", re.IGNORECASE
+)
+
+
 def restore_placeholders(text: str, originals: list[str]) -> str:
     """
     Restore placeholders previously masked by mask_placeholders and unescape the
@@ -127,15 +173,23 @@ def restore_placeholders(text: str, originals: list[str]) -> str:
     form (<x0/>), explicit pairs (<x0></x0>), re-casing, and incidental
     whitespace. Any unrecognised placeholder tags are stripped defensively so
     they never leak into the output.
+
+    Every sentinel is restored in a single pass, so the cost is linear in the
+    string length rather than one full scan per placeholder (#184).
     """
-    for idx, original in enumerate(originals):
-        pattern = re.compile(
-            rf"<\s*x{idx}\s*/?>(?:\s*<\s*/\s*x{idx}\s*>)?",
-            re.IGNORECASE,
-        )
-        # Function replacement keeps the original placeholder literal, so any
-        # backslashes in it are never treated as regex backreferences.
-        text = pattern.sub(lambda _match, value=original: value, text)
+
+    def _restore(match: re.Match) -> str:
+        digits = match.group(1)
+        idx = int(digits)
+        # A leading-zero index (<x01>) was never produced by the maskers, so it
+        # is unmapped and left for the strip below, exactly as before.
+        if str(idx) == digits and idx < len(originals):
+            # Returned from a function, so backslashes in the original are
+            # never treated as regex backreferences.
+            return originals[idx]
+        return match.group(0)
+
+    text = _RESTORE_PATTERN.sub(_restore, text)
 
     # Strip any residual/unmapped placeholder tags before unescaping so they
     # never surface in the translated output.
@@ -163,6 +217,33 @@ class TranslationResult(NamedTuple):
     terms_applied: int
 
 
+def _enforce_segment_limits(text: str, placeholder_count: int) -> None:
+    """
+    Bound per-segment work (#184). Over either cap the job fails with a clear
+    error before the glossary, the engine or restoration touch the segment.
+
+    Only masked placeholders are counted: glossary sentinels are bounded by the
+    segment length, which is capped here too.
+    """
+    if len(text) > settings.max_segment_chars:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Segment too large to translate: {len(text)} characters exceeds "
+                f"the limit of {settings.max_segment_chars} (MAX_SEGMENT_CHARS)."
+            ),
+        )
+    if placeholder_count > settings.max_placeholders_per_segment:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Segment too large to translate: {placeholder_count} placeholders "
+                f"exceeds the limit of {settings.max_placeholders_per_segment} "
+                "(MAX_PLACEHOLDERS_PER_SEGMENT)."
+            ),
+        )
+
+
 # Translation functions
 async def translate_text(
     text: str, target_lang: Optional[str] = None
@@ -177,6 +258,7 @@ async def translate_text(
     # Placeholders are masked FIRST so a glossary term can never match inside
     # one; both share the same sentinel index space.
     masked_text, originals = mask_placeholders(text)
+    _enforce_segment_limits(text, len(originals))
 
     terms_applied = 0
     if settings.glossary_enabled:
@@ -321,6 +403,9 @@ async def translate_xliff_with_progress(
             return
 
         for idx, trans_unit in enumerate(trans_units):
+            # Placeholder-only segments never await the engine; yield anyway so
+            # a long run of them cannot starve every other request (#184).
+            await asyncio.sleep(0)
             if jobs[job_id]["status"] in ("cancelled", "cancelling"):
                 finish_job(job_id, "cancelled")
                 logger.info("Job %s: cancelled at unit %d/%d", job_id, idx + 1, len(trans_units))
@@ -361,5 +446,6 @@ async def translate_xliff_with_progress(
         logger.error("Job %s: failed with HTTP error: %s", job_id, e.detail)
     except Exception as e:
         finish_job(job_id, "failed")
-        jobs[job_id]["error"] = f"XLIFF processing failed: {str(e)}"
-        logger.error("Job %s: failed with unexpected error: %s", job_id, e)
+        jobs[job_id]["error"] = errors.internal_error(
+            logger, "XLIFF processing failed", e, context=f"Job {job_id}"
+        )

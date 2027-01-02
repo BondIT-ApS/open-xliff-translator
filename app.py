@@ -15,12 +15,14 @@ from werkzeug.utils import secure_filename as werkzeug_secure_filename
 
 import cleanup
 import db
+import errors
 import glossary
 import translation
+from body_limit import BodyLimitMiddleware
 from middleware import install_middleware
 from settings import settings
 from translation import jobs, translate_xliff_with_progress
-from validation import validate_upload
+from validation import read_upload_within_limit, validate_upload
 
 # Configure logging
 logging.basicConfig(
@@ -88,6 +90,10 @@ templates = Jinja2Templates(directory="templates")
 # middleware.py. The UI's CSS/JS are served from /static so the CSP can stay at
 # script-src 'self' with no 'unsafe-inline'.
 app.mount("/static", StaticFiles(directory="static"), name="static")
+# Body size caps (issue #186). Added before install_middleware so it sits
+# innermost: behind the rate limiter, inside the security headers, and still
+# ahead of the multipart parser that would otherwise spool the body to disk.
+app.add_middleware(BodyLimitMiddleware)
 limiter = install_middleware(app)
 # ---------------------------------------------------------------------------
 
@@ -227,10 +233,17 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         logger.error("Path traversal attempt detected: %s", file_path)
         raise HTTPException(status_code=400, detail="Invalid file path")
 
+    # Refuse early when every job slot is taken, before parsing the XML.
+    translation.ensure_job_capacity()
+
     # Enforce the size limit and validate XLIFF structure before anything is
     # written to uploads/ and before the job is registered, so a rejected
     # upload leaves no file and nothing for the caller to poll.
     content = await validate_upload(file, request.headers.get("content-length"))
+
+    # Authoritative capacity check: no await between here and the job being
+    # registered, so two concurrent uploads cannot both take the last slot.
+    translation.ensure_job_capacity()
 
     try:
         translated_filename = secure_filename(f"translated_{filename}")
@@ -274,9 +287,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error processing upload: %s", e)
         raise HTTPException(
-            status_code=500, detail=f"File processing failed: {str(e)}"
+            status_code=500, detail=errors.internal_error(logger, "File processing failed", e)
         ) from e
 
 
@@ -428,9 +440,10 @@ async def health_check():
 # else; it is never an account credential.
 #
 # The surface is read-only on purpose: list, and re-download through the
-# existing /download/{job_id} route. There is no delete endpoint, so a forged
-# cross-site request has nothing to act on. Adding one later would make real
-# CSRF protection mandatory (see the decision recorded on issue #28).
+# existing /download/{job_id} route. Issue #28 recorded that any mutating
+# endpoint would make CSRF protection mandatory; the vocabulary endpoints (#142)
+# became exactly that, so cross-site unsafe requests are now refused app-wide by
+# CrossSiteRequestGuardMiddleware in middleware.py (#185).
 #
 # Recording lives here rather than in the upload handler so that a row exists
 # from the moment the job does — history has to survive the browser closing
@@ -520,7 +533,7 @@ async def history_session_middleware(request: Request, call_next):
         history.set_session_cookie(
             response,
             session_id,
-            secure=request.url.scheme == "https",
+            secure=settings.cookie_secure or request.url.scheme == "https",
             retention_days=settings.file_retention_days,
         )
     return response
@@ -606,7 +619,7 @@ async def create_glossary_term(payload: TermIn):
         )
     except glossary.InvalidTermError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    except glossary.DuplicateTermError as e:
+    except (glossary.DuplicateTermError, glossary.LimitExceededError) as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     logger.info("Created glossary term: %s -> %s", term.source_term, term.target_term)
     return TermOut(**term._asdict())
@@ -635,7 +648,7 @@ async def import_glossary(
     file: UploadFile = File(...),
 ):
     """Upload a CSV vocabulary, merging into or replacing the current one."""
-    raw = await file.read()
+    raw = await read_upload_within_limit(file, settings.max_glossary_import_bytes)
     try:
         content = raw.decode("utf-8-sig")
     except UnicodeDecodeError as e:
@@ -646,6 +659,8 @@ async def import_glossary(
         result = glossary.import_csv(db.get_connection(), content, target_lang, mode)
     except glossary.InvalidTermError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    except glossary.LimitExceededError as e:
+        raise HTTPException(status_code=413, detail=str(e)) from e
     return JSONResponse(content=result)
 
 

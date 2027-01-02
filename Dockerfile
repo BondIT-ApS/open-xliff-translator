@@ -61,13 +61,22 @@ COPY . .
 
 # Create the non-root user and every volume-backed directory.
 #
-# `data` must be created here, BEFORE the chown. Docker seeds a fresh named
-# volume from the image, so a directory missing from this list arrives
-# root-owned while the app runs as appuser, and the container dies at startup
-# with sqlite3.OperationalError: unable to open database file.
+# Only the volume-backed directories are chowned. Application code stays
+# root-owned and read-only to appuser, so a bug that lets a request write a
+# file can never rewrite app.py and turn into code execution on the next
+# restart (#191). `go-w` strips any group/world write bit the build context
+# carried in (a checkout made under umask 002 would otherwise hand appuser
+# write access to the code all the same).
+#
+# Every volume directory must be created here, in the same list it is chowned
+# from. Docker seeds a fresh named volume from the image, so a directory
+# missing from this list arrives root-owned while the app runs as appuser, and
+# the container dies at startup with sqlite3.OperationalError: unable to open
+# database file.
 RUN groupadd -r appuser && useradd -r -g appuser appuser && \
+    chmod -R go-w /app && \
     mkdir -p uploads processed data && \
-    chown -R appuser:appuser /app
+    chown -R appuser:appuser uploads processed data
 
 USER appuser
 
@@ -83,4 +92,10 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 # FastAPI lifespan shutdown never ran: the SQLite connection was killed rather
 # than closed, the httpx client was never released, and the cleanup task was
 # never cancelled. The `sh -c` wrapper is still needed to expand APP_PORT.
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${APP_PORT:-5003}"]
+#
+# Proxy headers (issue #187): X-Forwarded-For / X-Forwarded-Proto are honoured
+# ONLY from peers listed in FORWARDED_ALLOW_IPS. The default is the container's
+# own loopback, i.e. no external proxy is trusted. Behind Caddy, set it to the
+# address Caddy connects from (see README) so the rate limiter sees real clients
+# and the session cookie is marked Secure.
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${APP_PORT:-5003} --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}\""]

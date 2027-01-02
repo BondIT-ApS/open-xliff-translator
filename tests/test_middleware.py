@@ -456,26 +456,20 @@ class TestClientIdentifier:
         )
 
     def test_defaults_to_the_peer_address(self, monkeypatch):
-        """X-Forwarded-For is ignored unless explicitly trusted."""
+        """X-Forwarded-For is never parsed here; uvicorn resolves the client."""
         monkeypatch.setattr(settings, "rate_limit_trust_forwarded_for", False)
         request = self.make_request({"x-forwarded-for": "1.2.3.4"})
         assert client_identifier(request) == "10.0.0.1"
 
-    def test_uses_first_forwarded_hop_when_trusted(self, monkeypatch):
-        """Behind a trusted proxy the original client is used."""
+    def test_deprecated_trust_flag_no_longer_reads_the_header(self, monkeypatch):
+        """
+        RATE_LIMIT_TRUST_FORWARDED_FOR is ignored (issue #187).
+
+        It trusted the leftmost entry, which any client can forge. The key is
+        the resolved client address, which uvicorn sets from trusted proxies.
+        """
         monkeypatch.setattr(settings, "rate_limit_trust_forwarded_for", True)
         request = self.make_request({"x-forwarded-for": "1.2.3.4, 10.0.0.9"})
-        assert client_identifier(request) == "1.2.3.4"
-
-    def test_falls_back_when_forwarded_header_is_absent(self, monkeypatch):
-        """Trusting the header does not require it to be present."""
-        monkeypatch.setattr(settings, "rate_limit_trust_forwarded_for", True)
-        assert client_identifier(self.make_request()) == "10.0.0.1"
-
-    def test_falls_back_when_forwarded_header_is_blank(self, monkeypatch):
-        """An empty header value is not a usable key."""
-        monkeypatch.setattr(settings, "rate_limit_trust_forwarded_for", True)
-        request = self.make_request({"x-forwarded-for": "  ,  "})
         assert client_identifier(request) == "10.0.0.1"
 
     def test_falls_back_when_there_is_no_client(self, monkeypatch):

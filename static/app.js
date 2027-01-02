@@ -237,7 +237,10 @@ async function importTerms() {
         {method: "POST", body: form}
     );
     const body = await response.json();
-    if (body.errors && body.errors.length) {
+    if (!response.ok) {
+        // e.g. a replace refused because the CSV had no valid rows (#185).
+        showVocabError(typeof body.detail === "string" ? body.detail : `Import failed (${response.status})`);
+    } else if (body.errors && body.errors.length) {
         showVocabError(`${body.imported} imported, ${body.skipped} skipped: ${body.errors[0]}`);
     }
     input.value = "";

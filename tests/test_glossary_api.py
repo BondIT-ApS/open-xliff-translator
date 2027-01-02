@@ -1,4 +1,6 @@
 """Tests for the glossary REST endpoints."""
+import csv
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -143,3 +145,83 @@ class TestCsvImport:
         terms = client.get("/api/glossary?target_lang=da").json()
         assert len(terms) == 1
         assert terms[0]["target_term"] == "Bloker"
+
+
+class TestReplaceRefusesEmptyImport:
+    """Issue #185: 'replace' must never wipe the vocabulary for nothing."""
+
+    def _replace(self, client, text):
+        return client.post(
+            "/api/glossary/import?target_lang=da&mode=replace",
+            files={"file": ("terms.csv", text.encode("utf-8"), "text/csv")},
+        )
+
+    def _seed(self, client):
+        client.post("/api/glossary", json={"target_lang": "da", "source_term": "Ticket", "target_term": "Ticket"})
+        client.post("/api/glossary", json={"target_lang": "da", "source_term": "Ban", "target_term": "Bloker"})
+
+    def _sources(self, client):
+        return sorted(t["source_term"] for t in client.get("/api/glossary?target_lang=da").json())
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "source_term,target_term,match_case,enabled,note\n",
+            "wrong,header\nBan,Bloker\n",
+            "source_term,target_term,match_case,enabled,note\n,Missing,0,1,\nBad&,X,0,1,\n",
+        ],
+        ids=["empty-file", "header-only", "wrong-header", "only-invalid-rows"],
+    )
+    def test_replace_with_no_valid_rows_is_422_and_deletes_nothing(self, client, text):
+        self._seed(client)
+        response = self._replace(client, text)
+        assert response.status_code == 422
+        assert "no valid rows" in response.json()["detail"]
+        assert self._sources(client) == ["Ban", "Ticket"]
+
+    def test_merge_with_no_valid_rows_is_still_a_harmless_200(self, client):
+        self._seed(client)
+        response = client.post(
+            "/api/glossary/import?target_lang=da&mode=merge",
+            files={"file": ("terms.csv", b"wrong,header\n", "text/csv")},
+        )
+        assert response.status_code == 200
+        assert response.json()["imported"] == 0
+        assert self._sources(client) == ["Ban", "Ticket"]
+
+
+class TestCsvHardening:
+    """Formula escaping over HTTP, and malformed uploads as 422 (#190)."""
+
+    def _upload(self, client, text, mode="merge"):
+        return client.post(
+            f"/api/glossary/import?target_lang=da&mode={mode}",
+            files={"file": ("terms.csv", text.encode("utf-8"), "text/csv")},
+        )
+
+    def test_export_neutralises_formula(self, client):
+        client.post(
+            "/api/glossary",
+            json={"target_lang": "da", "source_term": "Ban", "target_term": '=HYPERLINK("http://evil","x")'},
+        )
+        body = client.get("/api/glossary/export?target_lang=da").text
+        assert "'=HYPERLINK" in body
+        assert ',"=HYPERLINK' not in body
+
+    def test_formula_round_trips_through_the_api(self, client):
+        client.post(
+            "/api/glossary",
+            json={"target_lang": "da", "source_term": "Ban", "target_term": "=1+1", "note": "'=literal"},
+        )
+        exported = client.get("/api/glossary/export?target_lang=da").text
+        self._upload(client, exported, mode="replace")
+        term = client.get("/api/glossary?target_lang=da").json()[0]
+        assert term["target_term"] == "=1+1"
+        assert term["note"] == "'=literal"
+
+    def test_malformed_csv_returns_422(self, client):
+        csv_text = "source_term,target_term\n" + "x" * (csv.field_size_limit() + 1) + ",y\n"
+        response = self._upload(client, csv_text)
+        assert response.status_code == 422
+        assert "CSV" in response.json()["detail"]

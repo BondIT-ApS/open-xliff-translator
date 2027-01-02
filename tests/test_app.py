@@ -2,6 +2,7 @@
 Comprehensive test suite for Open XLIFF Translator FastAPI application.
 """
 import os
+import re
 import uuid
 import shutil
 import asyncio
@@ -797,3 +798,30 @@ class TestFixtureFiles:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--cov=app", "--cov-report=term-missing"])
+
+
+class TestInternalErrorsStayInternal:
+    """Unexpected failures reach the client as a generic message plus a reference (#190)."""
+
+    def test_upload_failure_hides_exception_text(self, client, sample_xliff, caplog):
+        secret = "/app/uploads/very/secret/path"
+        # Fail inside the handler's try block: the job id is minted before it (#183),
+        # so the job directory creation is the first filesystem step that can raise.
+        with patch("app.os.makedirs", side_effect=OSError(f"[Errno 63] File name too long: '{secret}'")):
+            response = client.post(
+                "/upload", files={"file": ("leak_test.xlf", sample_xliff.encode(), "application/xml")}
+            )
+        try:
+            assert response.status_code == 500
+            detail = response.json()["detail"]
+            assert secret not in detail
+            assert "Errno" not in detail
+            match = re.search(r"reference ([0-9a-f]{8})", detail)
+            assert match, detail
+            # The full exception is logged server-side under the same reference.
+            logged = [r for r in caplog.records if match.group(1) in r.getMessage()]
+            assert logged and logged[0].exc_info is not None
+            assert secret in str(logged[0].exc_info[1])
+        finally:
+            if os.path.exists("uploads/leak_test.xlf"):
+                os.unlink("uploads/leak_test.xlf")
