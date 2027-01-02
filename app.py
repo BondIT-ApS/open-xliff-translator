@@ -14,6 +14,7 @@ from werkzeug.utils import secure_filename as werkzeug_secure_filename
 
 import cleanup
 import db
+import errors
 import glossary
 import translation
 from middleware import install_middleware
@@ -204,9 +205,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error processing upload: %s", e)
         raise HTTPException(
-            status_code=500, detail=f"File processing failed: {str(e)}"
+            status_code=500, detail=errors.internal_error(logger, "File processing failed", e)
         ) from e
 
 

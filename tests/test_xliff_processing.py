@@ -6,6 +6,7 @@ assertion is about how the XLIFF tree is read and written, not about
 translation quality.
 """
 import os
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -159,3 +160,24 @@ class TestZeroTransUnits:
         assert "trans-unit" in job["error"]
         assert job.get("download_url") is None
         assert not os.path.exists(output)
+
+
+class TestJobErrorsStayInternal:
+    """A job that fails unexpectedly reports a reference, not the exception (#190)."""
+
+    async def test_unexpected_failure_hides_exception_text(self, run_job, monkeypatch, caplog):
+        secret = "/app/processed/translated_secret.xlf"
+
+        def _broken_write(_root, _output_file):
+            raise PermissionError(f"[Errno 13] Permission denied: '{secret}'")
+
+        monkeypatch.setattr(translation, "_write_xliff", _broken_write)
+        job, _ = await run_job(os.path.join(FIXTURES, "sample2.xlf"))
+
+        assert job["status"] == "failed"
+        assert secret not in job["error"]
+        assert "Errno" not in job["error"]
+        match = re.search(r"reference ([0-9a-f]{8})", job["error"])
+        assert match, job["error"]
+        logged = [r for r in caplog.records if match.group(1) in r.getMessage()]
+        assert logged and secret in str(logged[0].exc_info[1])

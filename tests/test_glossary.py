@@ -1,4 +1,6 @@
 """Tests for the glossary term store."""
+import csv
+import io
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
@@ -383,3 +385,72 @@ class TestTranslateTextIntegration:
         result = await translation.translate_text("Ban", "da")
         assert result.text == "ENGINE_OUTPUT"
         assert result.terms_applied == 0
+
+
+class TestCsvFormulaEscaping:
+    """Exported cells can't run as spreadsheet formulas, and import undoes it (#190)."""
+
+    @pytest.mark.parametrize(
+        "value",
+        ['=HYPERLINK("http://evil","x")', "+45 1234", "-ing", "@user", "\tTabbed", "\rReturn"],
+    )
+    def test_formula_like_cells_are_prefixed_on_export(self, conn, value):
+        glossary.create_term(conn, "da", "Ban", value, note=value)
+        rows = list(csv.DictReader(io.StringIO(glossary.export_csv(conn, "da"))))
+        assert rows[0]["target_term"] == "'" + value
+        assert rows[0]["note"] == "'" + value
+
+    def test_source_term_is_escaped_too(self, conn):
+        glossary.create_term(conn, "da", "=cmd", "Bloker")
+        rows = list(csv.DictReader(io.StringIO(glossary.export_csv(conn, "da"))))
+        assert rows[0]["source_term"] == "'=cmd"
+
+    @pytest.mark.parametrize("value", ["Bloker", "'quoted", "don't", "a=b", "café"])
+    def test_ordinary_cells_are_untouched(self, conn, value):
+        glossary.create_term(conn, "da", "Ban", value)
+        rows = list(csv.DictReader(io.StringIO(glossary.export_csv(conn, "da"))))
+        assert rows[0]["target_term"] == value
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            '=HYPERLINK("http://evil","x")',
+            "+45 1234",
+            "-ing",
+            "@user",
+            "\tTabbed",
+            "'=already quoted",
+            "''=twice quoted",
+            "'quoted",
+            "'",
+            "Bloker",
+        ],
+    )
+    def test_export_then_import_round_trips_exactly(self, conn, value):
+        glossary.create_term(conn, "da", "Ban", value, note=value)
+        exported = glossary.export_csv(conn, "da")
+        glossary.import_csv(conn, exported, "da", mode="replace")
+        term = glossary.list_terms(conn, "da")[0]
+        assert term.target_term == value
+        assert term.note == value
+
+    def test_hand_written_formula_is_imported_verbatim(self, conn):
+        csv_text = "source_term,target_term,match_case,enabled,note\nBan,=SUM(A1),0,1,\n"
+        glossary.import_csv(conn, csv_text, "da")
+        assert glossary.list_terms(conn, "da")[0].target_term == "=SUM(A1)"
+
+
+class TestCsvMalformed:
+    """A CSV the parser can't read is a clear validation error, never a crash (#190)."""
+
+    def test_oversized_field_raises_invalid_term_error(self, conn):
+        csv_text = "source_term,target_term\n" + "x" * (csv.field_size_limit() + 1) + ",y\n"
+        with pytest.raises(glossary.InvalidTermError, match="CSV"):
+            glossary.import_csv(conn, csv_text, "da")
+
+    def test_malformed_replace_leaves_vocabulary_intact(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        csv_text = "source_term,target_term\n" + "x" * (csv.field_size_limit() + 1) + ",y\n"
+        with pytest.raises(glossary.InvalidTermError):
+            glossary.import_csv(conn, csv_text, "da", mode="replace")
+        assert len(glossary.list_terms(conn, "da")) == 1

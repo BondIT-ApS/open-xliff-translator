@@ -109,6 +109,7 @@ pytest --cov-report=html
    | `cleanup.py` | Retention sweep for files and the job store |
    | `validation.py` | Upload size cap and XLIFF structure validation |
    | `middleware.py` | Security headers, CSP, rate limiting |
+   | `errors.py` | Client-safe messages for unexpected failures |
 
    `http_client` and `jobs` live in `translation.py` as module-level globals and must
    be referenced as `translation.http_client` — never `from translation import
@@ -284,6 +285,14 @@ stage (pip and compilers) is unaffected and stays cached.
 - **Path Traversal Prevention**: `secure_filename()` strips path components and sanitizes special characters
 - **Input Validation**: Pydantic models validate all request payloads
 - **File Extension Validation**: Only `.xlf` files allowed for upload
+- **Client Errors**: Never return `str(e)` for an unexpected failure — it leaks paths and
+  internals. Use `errors.internal_error()`, which logs the traceback and returns a generic
+  message with a short reference. Deliberate validation messages (`HTTPException` details,
+  `InvalidTermError`/`DuplicateTermError`) stay as they are.
+- **CSV Export**: A glossary cell starting with `=`, `+`, `-`, `@`, tab or CR — optionally
+  after leading apostrophes — is exported with one extra leading `'` so spreadsheets can't
+  run it as a formula. Import strips exactly one `'` from any cell matching `'+[=+\-@\t\r]`,
+  so export → import snaps back losslessly, `'=x` included.
 
 ### Placeholder Masking
 

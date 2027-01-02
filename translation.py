@@ -13,6 +13,7 @@ import defusedxml.ElementTree as DET
 from fastapi import HTTPException
 
 import db
+import errors
 import glossary
 from settings import settings
 
@@ -349,5 +350,6 @@ async def translate_xliff_with_progress(
         logger.error("Job %s: failed with HTTP error: %s", job_id, e.detail)
     except Exception as e:
         finish_job(job_id, "failed")
-        jobs[job_id]["error"] = f"XLIFF processing failed: {str(e)}"
-        logger.error("Job %s: failed with unexpected error: %s", job_id, e)
+        jobs[job_id]["error"] = errors.internal_error(
+            logger, "XLIFF processing failed", e, context=f"Job {job_id}"
+        )
