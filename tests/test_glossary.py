@@ -458,6 +458,24 @@ class TestTranslateTextIntegration:
         assert result.terms_applied == 0
 
 
+class TestImportReplaceRefusal:
+    """Issue #185: a replace that parsed zero valid rows is refused and rolled back."""
+
+    def test_zero_valid_rows_raises_and_keeps_terms(self, conn):
+        glossary.create_term(conn, "da", "Ticket", "Ticket")
+        with pytest.raises(glossary.InvalidTermError, match="no valid rows"):
+            glossary.import_csv(conn, "wrong,header\nfoo,bar\n", "da", mode="replace")
+        assert [t.source_term for t in glossary.list_terms(conn, "da")] == ["Ticket"]
+        assert not conn.in_transaction
+
+    def test_refusal_mentions_the_first_row_error(self, conn):
+        glossary.create_term(conn, "da", "Ticket", "Ticket")
+        text = "source_term,target_term,match_case,enabled,note\n,Missing,0,1,\n"
+        with pytest.raises(glossary.InvalidTermError, match="Row 2"):
+            glossary.import_csv(conn, text, "da", mode="replace")
+        assert len(glossary.list_terms(conn, "da")) == 1
+
+
 class TestCsvFormulaEscaping:
     """Exported cells can't run as spreadsheet formulas, and import undoes it (#190)."""
 

@@ -397,6 +397,11 @@ def import_csv(
     A bad row is skipped and reported rather than failing the whole upload —
     a 200-row vocabulary should not be rejected over one typo. 'replace' runs
     inside a transaction, so a failure leaves the previous vocabulary intact.
+
+    A 'replace' that parses zero valid rows (empty file, wrong header, every
+    row invalid) is refused with ``InvalidTermError`` and rolled back: wiping
+    the whole vocabulary is never the plausible intent of such a file (#185).
+    To empty a vocabulary, delete its terms explicitly.
     """
     if mode not in ("merge", "replace"):
         raise InvalidTermError("mode must be 'merge' or 'replace'")
@@ -435,6 +440,12 @@ def import_csv(
             except (InvalidTermError, DuplicateTermError) as e:
                 skipped += 1
                 errors.append(f"Row {number}: {e}")
+        if mode == "replace" and imported == 0:
+            detail = f" ({errors[0]})" if errors else ""
+            raise InvalidTermError(
+                "Refusing to replace the vocabulary: the CSV has no valid rows"
+                f"{detail}. Expected a header of {', '.join(CSV_COLUMNS)}."
+            )
         conn.commit()
     except Exception:
         conn.rollback()

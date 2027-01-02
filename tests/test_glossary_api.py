@@ -147,6 +147,50 @@ class TestCsvImport:
         assert terms[0]["target_term"] == "Bloker"
 
 
+class TestReplaceRefusesEmptyImport:
+    """Issue #185: 'replace' must never wipe the vocabulary for nothing."""
+
+    def _replace(self, client, text):
+        return client.post(
+            "/api/glossary/import?target_lang=da&mode=replace",
+            files={"file": ("terms.csv", text.encode("utf-8"), "text/csv")},
+        )
+
+    def _seed(self, client):
+        client.post("/api/glossary", json={"target_lang": "da", "source_term": "Ticket", "target_term": "Ticket"})
+        client.post("/api/glossary", json={"target_lang": "da", "source_term": "Ban", "target_term": "Bloker"})
+
+    def _sources(self, client):
+        return sorted(t["source_term"] for t in client.get("/api/glossary?target_lang=da").json())
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "source_term,target_term,match_case,enabled,note\n",
+            "wrong,header\nBan,Bloker\n",
+            "source_term,target_term,match_case,enabled,note\n,Missing,0,1,\nBad&,X,0,1,\n",
+        ],
+        ids=["empty-file", "header-only", "wrong-header", "only-invalid-rows"],
+    )
+    def test_replace_with_no_valid_rows_is_422_and_deletes_nothing(self, client, text):
+        self._seed(client)
+        response = self._replace(client, text)
+        assert response.status_code == 422
+        assert "no valid rows" in response.json()["detail"]
+        assert self._sources(client) == ["Ban", "Ticket"]
+
+    def test_merge_with_no_valid_rows_is_still_a_harmless_200(self, client):
+        self._seed(client)
+        response = client.post(
+            "/api/glossary/import?target_lang=da&mode=merge",
+            files={"file": ("terms.csv", b"wrong,header\n", "text/csv")},
+        )
+        assert response.status_code == 200
+        assert response.json()["imported"] == 0
+        assert self._sources(client) == ["Ban", "Ticket"]
+
+
 class TestCsvHardening:
     """Formula escaping over HTTP, and malformed uploads as 422 (#190)."""
 
