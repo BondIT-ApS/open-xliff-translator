@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     libretranslate_languages_url: str = "http://libretranslate:5000/languages"
     default_target_language: str = "da"
     glossary_enabled: bool = True
+    # Per-segment work bounds (#184). A segment over either cap fails the job
+    # with a clear error rather than doing unbounded work on the event loop.
+    max_segment_chars: int = 50_000
+    max_placeholders_per_segment: int = 1_000
 
     # HTTP client settings
     http_timeout: float = 30.0

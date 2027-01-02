@@ -373,13 +373,25 @@ def substitute(compiled: CompiledGlossary, matched: str) -> Optional[str]:
     return apply_case(matched, term.target_term)
 
 
+# Markup that mask_placeholders leaves in its output: sentinel tags (the only
+# '<' left once the text is escaped), the entities html.escape produced, and an
+# escaped entity the source itself carried (&amp;quot;). None of it is literal
+# text, so terms are matched only in the runs between these spans.
+_MARKUP_PATTERN = re.compile(
+    r"<[^<>]*>|&(?:amp;)?(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"
+)
+
+
 def mask_glossary(
     text: str, compiled: CompiledGlossary, originals: list
 ) -> tuple[str, int]:
     """Replace glossary terms with sentinel tags, appending replacements.
 
-    Runs on text that mask_placeholders has already escaped and masked, so a
-    term can never match inside a placeholder. Replacements are appended to the
+    Runs on text that mask_placeholders has already escaped and masked. Terms
+    are matched only in literal text runs, never inside a sentinel tag or an
+    entity, so a term such as 'x0' or 'amp' cannot corrupt a placeholder or an
+    escaped character. Markup on either side of a run is a non-word boundary,
+    exactly as the lookarounds saw it before. Replacements are appended to the
     same `originals` list the placeholders use, continuing the index counter,
     so restore_placeholders handles both uniformly.
 
@@ -402,10 +414,32 @@ def mask_glossary(
         count += 1
         return f"<x{index}></x{index}>"
 
-    return compiled.pattern.sub(_replace, text), count
+    pieces = []
+    start = 0
+    for markup in _MARKUP_PATTERN.finditer(text):
+        pieces.append(compiled.pattern.sub(_replace, text[start:markup.start()]))
+        pieces.append(markup.group(0))
+        start = markup.end()
+    pieces.append(compiled.pattern.sub(_replace, text[start:]))
+    return "".join(pieces), count
 
 
 CSV_COLUMNS = ["source_term", "target_term", "match_case", "enabled", "note"]
+
+# Spreadsheets run a cell starting with one of these as a formula (OWASP CSV
+# injection). Export prefixes such a cell with one apostrophe; import removes it.
+# A value that already starts with apostrophes before a trigger ("'=x") is
+# prefixed too, so stripping one apostrophe on import is always exact.
+_FORMULA_LIKE = re.compile(r"'*[=+\-@\t\r]")
+_ESCAPED_FORMULA = re.compile(r"'+[=+\-@\t\r]")
+
+
+def _escape_cell(value: str) -> str:
+    return "'" + value if _FORMULA_LIKE.match(value) else value
+
+
+def _unescape_cell(value: str) -> str:
+    return value[1:] if _ESCAPED_FORMULA.match(value) else value
 
 
 def export_csv(conn: sqlite3.Connection, target_lang: Optional[str] = None) -> str:
@@ -416,11 +450,11 @@ def export_csv(conn: sqlite3.Connection, target_lang: Optional[str] = None) -> s
     for term in list_terms(conn, target_lang):
         writer.writerow(
             {
-                "source_term": term.source_term,
-                "target_term": term.target_term,
+                "source_term": _escape_cell(term.source_term),
+                "target_term": _escape_cell(term.target_term),
                 "match_case": int(term.match_case),
                 "enabled": int(term.enabled),
-                "note": term.note or "",
+                "note": _escape_cell(term.note or ""),
             }
         )
     return buffer.getvalue()
@@ -458,6 +492,11 @@ def import_csv(
     anything changes. Conflicts are checked against an in-memory index built
     with one query, so the import is linear in the number of rows; a per-row
     SQL lookup made it quadratic (issue #186).
+
+    A 'replace' that parses zero valid rows (empty file, wrong header, every
+    row invalid) is refused with ``InvalidTermError`` and rolled back: wiping
+    the whole vocabulary is never the plausible intent of such a file (#185).
+    To empty a vocabulary, delete its terms explicitly.
     """
     if mode not in ("merge", "replace"):
         raise InvalidTermError("mode must be 'merge' or 'replace'")
@@ -465,7 +504,14 @@ def import_csv(
     content = content.lstrip("﻿")
     reader = csv.DictReader(io.StringIO(content))
     max_rows = settings.max_glossary_import_rows
-    rows = list(itertools.islice(reader, max_rows + 1))
+    try:
+        rows = list(itertools.islice(reader, max_rows + 1))
+    except csv.Error as e:
+        logger.warning("Glossary import rejected: malformed CSV at line %d (%s)", reader.line_num, e)
+        raise InvalidTermError(
+            f"Malformed CSV near line {reader.line_num}: check quoting, and that no field"
+            f" exceeds {csv.field_size_limit()} characters"
+        ) from e
     if len(rows) > max_rows:
         raise LimitExceededError(
             f"CSV has more than {max_rows} rows; split it into smaller files"
@@ -482,8 +528,8 @@ def import_csv(
         count = sum(len(candidates) for candidates in index.values())
 
         for number, row in enumerate(rows, start=2):
-            source_term = (row.get("source_term") or "").strip()
-            target_term = (row.get("target_term") or "").strip()
+            source_term = _unescape_cell((row.get("source_term") or "").strip())
+            target_term = _unescape_cell((row.get("target_term") or "").strip())
             match_case = _truthy(row.get("match_case"), False)
             try:
                 _validate(source_term, target_term)
@@ -498,7 +544,7 @@ def import_csv(
                     target_term=target_term,
                     match_case=match_case,
                     enabled=_truthy(row.get("enabled"), True),
-                    note=(row.get("note") or "").strip() or None,
+                    note=_unescape_cell((row.get("note") or "").strip()) or None,
                 )
                 candidates.append((row_id, source_term, match_case))
                 count += 1
@@ -506,6 +552,12 @@ def import_csv(
             except (InvalidTermError, DuplicateTermError, LimitExceededError) as e:
                 skipped += 1
                 errors.append(f"Row {number}: {e}")
+        if mode == "replace" and imported == 0:
+            detail = f" ({errors[0]})" if errors else ""
+            raise InvalidTermError(
+                "Refusing to replace the vocabulary: the CSV has no valid rows"
+                f"{detail}. Expected a header of {', '.join(CSV_COLUMNS)}."
+            )
         conn.commit()
     except Exception:
         conn.rollback()

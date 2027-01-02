@@ -14,6 +14,7 @@ from werkzeug.utils import secure_filename as werkzeug_secure_filename
 
 import cleanup
 import db
+import errors
 import glossary
 import translation
 from body_limit import BodyLimitMiddleware
@@ -216,9 +217,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error processing upload: %s", e)
         raise HTTPException(
-            status_code=500, detail=f"File processing failed: {str(e)}"
+            status_code=500, detail=errors.internal_error(logger, "File processing failed", e)
         ) from e
 
 
@@ -363,9 +363,10 @@ async def health_check():
 # else — it is never an authentication credential.
 #
 # The surface is read-only on purpose: list, and re-download through the
-# existing /download route. There is no delete endpoint, so a forged
-# cross-site request has nothing to act on. Adding one later would make real
-# CSRF protection mandatory (see the decision recorded on issue #28).
+# existing /download route. Issue #28 recorded that any mutating endpoint
+# would make CSRF protection mandatory; the vocabulary endpoints (#142) became
+# exactly that, so cross-site unsafe requests are now refused app-wide by
+# CrossSiteRequestGuardMiddleware in middleware.py (#185).
 #
 # Recording lives here rather than in the upload handler so that a row exists
 # from the moment the job does — history has to survive the browser closing

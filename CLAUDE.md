@@ -109,6 +109,7 @@ pytest --cov-report=html
    | `cleanup.py` | Retention sweep for files and the job store |
    | `validation.py` | Upload size cap and XLIFF structure validation |
    | `middleware.py` | Security headers, CSP, rate limiting |
+   | `errors.py` | Client-safe messages for unexpected failures |
 
    `http_client` and `jobs` live in `translation.py` as module-level globals and must
    be referenced as `translation.http_client` — never `from translation import
@@ -220,6 +221,13 @@ rows), longest-match-first, word-bounded by lookarounds, case-insensitive with
 casing carried to the target. Rows with `match_case` match exact casing and emit
 their target verbatim.
 
+Terms snap onto **literal text only**. `mask_glossary` splits the masked string
+into sentinel tags, entities (`&amp;`, and escaped source entities such as
+`&amp;quot;`) and the text runs between them, and matches only the runs — so a
+row like `x0` or `amp` can never chew through a placeholder or an escaped
+character (#189). Markup is a non-word boundary, so `Ban %s` and `Tom & Jerry`
+still match.
+
 `translate_text` returns a `TranslationResult`, **not a `str`** — every return
 path must run restoration, including the no-translatable-text early return and
 the post-retry fallback, or overrides are silently dropped exactly when the
@@ -242,6 +250,27 @@ exactly as it does the lowercase forms.
 `/docs` and `/redoc` get a separately scoped policy, matched by exact path so it
 can never reach an application response.
 
+### Cross-Site Request Guard
+
+`CrossSiteRequestGuardMiddleware` (`middleware.py`, #185) answers `403` to any
+unsafe method (everything but `GET`/`HEAD`/`OPTIONS`) that a browser sends on
+another site's behalf — a plain cross-site `multipart/form-data` POST once
+could replace the whole vocabulary. The studs it checks, in order:
+
+- `Sec-Fetch-Site`, when present, is authoritative: only `same-origin` and
+  `none` pass. `same-site` is **refused** on purpose — it is a sibling origin
+  on the same registrable domain, not this app.
+- Otherwise an `Origin` must match the `Host` header on hostname and effective
+  port (scheme comes from `Origin`, so TLS termination at Caddy still matches).
+  `Origin: null` never matches.
+- No header at all (curl, scripts, `TestClient`) is allowed.
+
+It relies on the reverse proxy preserving `Host` (Caddy does by default). It is
+the reason the "no CSRF needed" note from #147 no longer applies: #28 added a
+session cookie and #142 added mutating endpoints. Relatedly, a glossary
+`mode=replace` import that parses zero valid rows is refused with `422` and
+rolled back — an empty or mis-headed CSV never wipes the vocabulary.
+
 ### Runtime vs Development Dependencies
 
 `requirements.txt` is **runtime only** — it is exactly what the Docker image
@@ -260,12 +289,19 @@ CVEs the application never touched.
 
 ### Docker Volume Ownership
 
-Any new directory backed by a volume must be created in the Dockerfile's
-`mkdir -p` **before** `chown -R appuser:appuser /app`. Docker seeds a fresh
-named volume from the image, so a directory missing from that list arrives
-root-owned while the app runs as non-root `appuser`, and the container dies at
-startup with `sqlite3.OperationalError: unable to open database file`. This is
-invisible to the test suite — it only appears in a real container run.
+Any new directory backed by a volume must be added to **both** the Dockerfile's
+`mkdir -p` and the `chown -R appuser:appuser` that follows it, before the
+`USER appuser` switch. Docker seeds a fresh named volume from the image, so a
+directory missing from that list arrives root-owned while the app runs as
+non-root `appuser`, and the container dies at startup with
+`sqlite3.OperationalError: unable to open database file`. This is invisible to
+the test suite — it only appears in a real container run.
+
+Only those volume directories are chowned. Application code stays root-owned
+and read-only to `appuser` (#191): never go back to `chown -R appuser:appuser
+/app`, which let any file-write bug rewrite `app.py` and become code execution
+on the next restart. `data/` and `*.db*` are in `.dockerignore` so a local
+build can never bake a developer's database into the image.
 
 ### Docker Build Cache and OS Packages
 
@@ -284,6 +320,14 @@ stage (pip and compilers) is unaffected and stays cached.
 - **Path Traversal Prevention**: `secure_filename()` strips path components and sanitizes special characters
 - **Input Validation**: Pydantic models validate all request payloads
 - **File Extension Validation**: Only `.xlf` files allowed for upload
+- **Client Errors**: Never return `str(e)` for an unexpected failure — it leaks paths and
+  internals. Use `errors.internal_error()`, which logs the traceback and returns a generic
+  message with a short reference. Deliberate validation messages (`HTTPException` details,
+  `InvalidTermError`/`DuplicateTermError`) stay as they are.
+- **CSV Export**: A glossary cell starting with `=`, `+`, `-`, `@`, tab or CR — optionally
+  after leading apostrophes — is exported with one extra leading `'` so spreadsheets can't
+  run it as a formula. Import strips exactly one `'` from any cell matching `'+[=+\-@\t\r]`,
+  so export → import snaps back losslessly, `'=x` included.
 
 ### Request and Work Limits
 
@@ -319,7 +363,9 @@ the engine from ever seeing a placeholder:
    treats the sentinels as inline markup to carry across untouched instead of as words
    to translate, reorder, or reformat.
 3. **Restore**: `restore_placeholders()` puts each original literal back by index and
-   unescapes the result.
+   unescapes the result — in **one** `re.sub` pass whose callback looks the index up in
+   `originals`. Never go back to one regex per placeholder: that was quadratic and let a
+   placeholder-only segment block the event loop for minutes (#184).
 
 Recognised placeholder formats (most specific pattern wins): `%%`, positional printf
 (`%1$s`, `%2$d`), plain printf (`%s`, `%d`, `%.2f`, `%02d`, `%@`, `%n`), double-brace
@@ -328,6 +374,14 @@ Recognised placeholder formats (most specific pattern wins): `%%`, positional pr
 Restoration is deliberately forgiving about what comes back: it tolerates self-closing
 tags (`<x0/>`), explicit pairs, re-casing, and stray whitespace. Any sentinel tag that
 can't be mapped is stripped defensively, so a mangled tag never leaks into the output.
+
+Every segment is size-checked right after placeholder masking, before the glossary,
+the engine or restoration touch it: over
+`MAX_SEGMENT_CHARS` (default 50,000) or `MAX_PLACEHOLDERS_PER_SEGMENT` (default 1,000)
+`translate_text()` raises a 413 and the job fails with an error naming the cap — a
+loud failure beats a silently untranslated brick. The job loop also yields
+(`await asyncio.sleep(0)`) before each unit, since placeholder-only segments never
+await the engine.
 
 `has_translatable_text()` guards the round trip — once the sentinels are removed, a
 string needs a run of at least two letters to be worth sending. This keeps
@@ -376,6 +430,13 @@ When creating/updating `<target>` elements:
    - Builds multi-platform image using Docker Buildx
    - Tags with `latest` and version-date format (e.g., `v1.0.0-20250125`)
    - Pushes to Docker Hub: `maboni82/open-xliff-translator`
+   - Also runs weekly on a schedule (Sundays 22:40 UTC) to pick up Debian security
+     updates. **Scheduled and manual runs always build** — only `push` consults
+     the `HEAD~1..HEAD` diff. The weekly rebuild used to skip whenever the last
+     commit touched no backend files, so OS fixes only shipped alongside code.
+   - Trivy scans the pushed image **by digest** in its own `image-scan` job, which
+     holds no Docker Hub secret and only `contents: read` + `security-events:
+     write`. Third-party scanner code never shares a job with publish credentials.
 
 2. **LEGO Quality Gate - PR Validation** (`.github/workflows/pr-quality-gate.yml`)
    - Triggers on pull requests to `main` (opened, synchronize, reopened)
@@ -383,7 +444,9 @@ When creating/updating `<target>` elements:
      - **Discover LEGO Building Plan**: detects which areas changed (backend, frontend,
        workflows), tallies change statistics, and posts a LEGO-themed PR comment
      - **Lint Backend**: Pylint on every root module via `.pylintrc` (non-blocking, uses `|| true`)
-     - **Lint Workflows**: actionlint across `.github/workflows/`
+     - **Lint Workflows**: actionlint across `.github/workflows/`, installed from a
+       pinned release tarball verified against its SHA-256 (never `curl | bash`
+       from a branch)
      - **Backend Quality**: `pytest` with coverage, uploads to CodeCov, then Bandit and
        Safety CLI security scans (Safety results uploaded as artifacts)
      - **CodeQL Security Analysis**: security scanning for Python and JavaScript/TypeScript
@@ -404,6 +467,21 @@ When creating/updating `<target>` elements:
      Node via `npm audit`; freshness via `pip list --outdated` / `npm outdated`
    - Opens or updates a single GitHub issue in place rather than flooding the inbox,
      and auto-closes the previous week's issue once a scan comes back fully clean
+
+### Supply-Chain Pinning
+
+Every brick in the pipeline is a known brick:
+
+- **Every `uses:` is pinned to a full 40-character commit SHA**, first-party
+  `actions/*` included, with the exact version as a trailing comment
+  (`actions/checkout@<sha> # v6.1.0`). Tags are mutable; a SHA is not. Resolve a
+  new pin read-only with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and
+  dereference annotated tags to the commit they point at.
+- **Scanner tooling is version-pinned** (`safety==…`, `pip-audit==…`, actionlint
+  version + SHA-256). Bump pins deliberately, in their own PR.
+- Dependabot's `github-actions` ecosystem stays in security-updates-only mode
+  (`open-pull-requests-limit: 0`), like pip and docker; it understands SHA pins
+  and rewrites the version comment when it does open a security PR.
 
 ## Git Commit and PR Conventions
 
