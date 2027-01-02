@@ -7,6 +7,7 @@ absent or actively lying about the body size.
 """
 import io
 import os
+import shutil
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
@@ -402,9 +403,11 @@ class TestUploadRouteStructureEnforcement:
                 "/upload", files={"file": ("valid_145.xlf", VALID_XLIFF, "application/xml")}
             )
             assert response.status_code == 200
-            assert len(response.json()["job_id"]) == 36
-            assert os.path.exists(os.path.join(settings.upload_folder, "valid_145.xlf"))
+            job_id = response.json()["job_id"]
+            assert len(job_id) == 36
+            # Stored per job (#183), never under the bare client filename.
+            assert os.path.exists(os.path.join(settings.upload_folder, job_id, "valid_145.xlf"))
         finally:
-            leftover = os.path.join(settings.upload_folder, "valid_145.xlf")
-            if os.path.exists(leftover):
-                os.unlink(leftover)
+            for leftover in set(os.listdir(settings.upload_folder)) - uploads_snapshot:
+                for folder in (settings.upload_folder, settings.processed_folder):
+                    shutil.rmtree(os.path.join(folder, leftover), ignore_errors=True)

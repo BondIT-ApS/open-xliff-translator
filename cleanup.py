@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import db
 from settings import settings
-from translation import jobs
+from translation import is_job_id, jobs
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,12 @@ def _cleanup_folder(folder: str, cutoff: float) -> int:
     removed = 0
     for entry in entries:
         try:
-            # Only plain files are ours to remove; subdirectories are left alone.
+            # Per-job directories (#183) are pruned file by file; any other
+            # subdirectory is not ours and is left alone. Symlinks are never
+            # followed into.
+            if entry.is_dir(follow_symlinks=False) and is_job_id(entry.name):
+                removed += _cleanup_job_dir(entry, cutoff)
+                continue
             if not entry.is_file():
                 continue
             if entry.stat().st_mtime >= cutoff:
@@ -65,6 +70,19 @@ def _cleanup_folder(folder: str, cutoff: float) -> int:
             # One undeletable file (permissions, in use, a race with a download)
             # must never abort the sweep or kill the periodic task.
             logger.warning("Cleanup: could not remove %s: %s", entry.path, e)
+    return removed
+
+
+def _cleanup_job_dir(entry: os.DirEntry, cutoff: float) -> int:
+    """Prune one job directory's expired files, then the directory once empty."""
+    # Read before pruning: removing a file bumps the directory's own mtime. A
+    # directory created just now (an upload about to write its file) is young
+    # and therefore kept even while still empty.
+    dir_mtime = entry.stat(follow_symlinks=False).st_mtime
+    removed = _cleanup_folder(entry.path, cutoff)
+    if dir_mtime < cutoff and not os.listdir(entry.path):
+        os.rmdir(entry.path)
+        logger.info("Cleanup: removed expired job directory %s", entry.path)
     return removed
 
 

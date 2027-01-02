@@ -503,18 +503,17 @@ def import_csv(
 
     content = content.lstrip("﻿")
     reader = csv.DictReader(io.StringIO(content))
-    max_rows = settings.max_glossary_import_rows
     try:
-        rows = list(itertools.islice(reader, max_rows + 1))
+        rows = list(itertools.islice(reader, settings.max_glossary_import_rows + 1))
     except csv.Error as e:
         logger.warning("Glossary import rejected: malformed CSV at line %d (%s)", reader.line_num, e)
         raise InvalidTermError(
             f"Malformed CSV near line {reader.line_num}: check quoting, and that no field"
             f" exceeds {csv.field_size_limit()} characters"
         ) from e
-    if len(rows) > max_rows:
+    if len(rows) > settings.max_glossary_import_rows:
         raise LimitExceededError(
-            f"CSV has more than {max_rows} rows; split it into smaller files"
+            f"CSV has more than {settings.max_glossary_import_rows} rows; split it into smaller files"
         )
 
     imported, skipped, errors = 0, 0, []

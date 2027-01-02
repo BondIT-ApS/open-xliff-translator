@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 import db
 import history
-from app import app, history_processed_path
+from app import app, job_output_path
 from settings import settings
 from translation import jobs
 
@@ -69,15 +69,16 @@ def upload(test_client, filename="sample.xlf"):
 def complete_job(env, job_id, original="sample.xlf", content=b"<xliff/>"):
     """Drive a job to the state translation.py leaves behind on success."""
     translated = f"translated_{original}"
-    (env.processed / translated).write_bytes(content)
-    jobs[job_id] = {
+    (env.processed / job_id).mkdir(exist_ok=True)
+    (env.processed / job_id / translated).write_bytes(content)
+    jobs[job_id].update({
         "status": "completed",
         "completed": 1,
         "total": 1,
-        "download_url": f"/download/{translated}",
+        "download_url": f"/download/{job_id}",
         "error": None,
         "task": None,
-    }
+    })
     return translated
 
 
@@ -176,7 +177,7 @@ class TestRecordingOnCompletion:
         assert entry["status"] == history.VIEW_AVAILABLE
         assert entry["original_filename"] == "sample.xlf"
         assert entry["translated_filename"] == translated
-        assert entry["download_url"] == f"/download/{translated}"
+        assert entry["download_url"] == f"/download/{job_id}"
         assert entry["file_size"] == len(b"<xliff/>")
         assert entry["target_language"] == settings.default_target_language
 
@@ -239,13 +240,13 @@ class TestSessionIsolation:
         history.record_job(env.conn, "session-a", "job-a", "da")
         history.record_job(env.conn, "session-b", "job-b", "da")
         entries = history.list_history(
-            env.conn, "session-a", retention_days=7, resolve_path=lambda _name: None
+            env.conn, "session-a", retention_days=7, resolve_path=lambda _job_id: None
         )
         assert [entry["job_id"] for entry in entries] == ["job-a"]
 
 
 class TestReDownload:
-    """Re-download goes through the existing /download route."""
+    """Re-download goes through the existing /download/{job_id} route."""
 
     def test_download_url_from_history_serves_the_file(self, client, env):
         job_id = upload(client)
@@ -256,22 +257,25 @@ class TestReDownload:
         assert response.status_code == 200
         assert response.content == b"<xliff>translated</xliff>"
 
-    def test_resolved_path_is_inside_the_processed_folder(self, env):
-        resolved = history_processed_path("translated_sample.xlf")
-        assert resolved == os.path.join(str(env.processed), "translated_sample.xlf")
+    def test_resolved_path_is_inside_the_jobs_processed_folder(self, client, env):
+        job_id = upload(client)
+        translated = complete_job(env, job_id)
+        resolved = job_output_path(job_id)
+        assert resolved == os.path.join(str(env.processed), job_id, translated)
 
     @pytest.mark.parametrize(
-        "filename", ["", "../../etc/passwd", "sub/dir/file.xlf", "..\\windows.xlf"]
+        "job_id",
+        ["", "../../etc/passwd", "sub/dir/file.xlf", "..\\windows.xlf", "translated_sample.xlf"],
     )
-    def test_names_the_download_route_would_rewrite_are_rejected(self, env, filename):
-        # pylint: disable=unused-argument
-        assert history_processed_path(filename) is None
+    def test_anything_but_a_job_id_is_rejected(self, env, job_id):
+        (env.processed / "translated_sample.xlf").write_bytes(b"legacy")
+        assert job_output_path(job_id) is None
 
     def test_no_second_download_route_is_registered(self):
         download_routes = [
             route.path for route in app.routes if "download" in getattr(route, "path", "")
         ]
-        assert download_routes == ["/download/{filename}"]
+        assert download_routes == ["/download/{job_id}"]
 
 
 class TestUnavailableFiles:
@@ -281,7 +285,7 @@ class TestUnavailableFiles:
         job_id = upload(client)
         translated = complete_job(env, job_id)
         client.get("/api/history")  # persist completion
-        os.remove(env.processed / translated)
+        os.remove(env.processed / job_id / translated)
 
         entry = client.get("/api/history").json()["entries"][0]
         assert entry["status"] == history.VIEW_UNAVAILABLE
@@ -298,7 +302,7 @@ class TestUnavailableFiles:
         env.conn.commit()
 
         entry = history.list_history(
-            env.conn, "session-a", retention_days=7, resolve_path=lambda _name: None
+            env.conn, "session-a", retention_days=7, resolve_path=lambda _job_id: None
         )[0]
         assert entry["status"] == history.VIEW_EXPIRED
         assert entry["download_url"] is None
@@ -306,7 +310,7 @@ class TestUnavailableFiles:
     def test_expires_at_is_created_at_plus_retention(self, env):
         history.record_job(env.conn, "session-a", "job-a", "da")
         entry = history.list_history(
-            env.conn, "session-a", retention_days=7, resolve_path=lambda _name: None
+            env.conn, "session-a", retention_days=7, resolve_path=lambda _job_id: None
         )[0]
         created = datetime.fromisoformat(entry["created_at"])
         expires = datetime.fromisoformat(entry["expires_at"])

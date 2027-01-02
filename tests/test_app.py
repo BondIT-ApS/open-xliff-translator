@@ -3,6 +3,8 @@ Comprehensive test suite for Open XLIFF Translator FastAPI application.
 """
 import os
 import re
+import uuid
+import shutil
 import asyncio
 import tempfile
 from unittest.mock import patch, AsyncMock, MagicMock
@@ -17,6 +19,8 @@ from app import (
     validate_path_in_directory,
 )
 import db
+import history
+from settings import settings
 from translation import (
     jobs,
     mask_placeholders,
@@ -24,6 +28,14 @@ from translation import (
     has_translatable_text,
     translate_text,
 )
+
+def remove_job_files(job_id):
+    """Remove a job's per-job upload and output directories (#183)."""
+    if not job_id:
+        return
+    for folder in (settings.upload_folder, settings.processed_folder):
+        shutil.rmtree(os.path.join(folder, job_id), ignore_errors=True)
+
 
 # Test fixtures
 @pytest.fixture
@@ -111,6 +123,7 @@ class TestUploadEndpoint:
             tmp_file.flush()
             tmp_path = tmp_file.name
 
+        data = {}
         try:
             with open(tmp_path, 'rb') as f:
                 response = client.post(
@@ -125,8 +138,7 @@ class TestUploadEndpoint:
             assert len(data["job_id"]) == 36  # UUID format
         finally:
             os.unlink(tmp_path)
-            if os.path.exists("uploads/test.xlf"):
-                os.unlink("uploads/test.xlf")
+            remove_job_files(data.get("job_id"))
 
     def test_upload_no_file(self, client):
         """Test upload with no file provided."""
@@ -352,6 +364,7 @@ class TestAsyncUploadFlow:
                 tmp_file.write(sample_xliff.encode())
                 tmp_path = tmp_file.name
 
+            job_id = None
             try:
                 with open(tmp_path, 'rb') as f:
                     upload_resp = await ac.post(
@@ -373,10 +386,7 @@ class TestAsyncUploadFlow:
                 assert data["total"] >= 0
             finally:
                 os.unlink(tmp_path)
-                if os.path.exists("uploads/async_test.xlf"):
-                    os.unlink("uploads/async_test.xlf")
-                if os.path.exists("processed/translated_async_test.xlf"):
-                    os.unlink("processed/translated_async_test.xlf")
+                remove_job_files(job_id)
 
     @patch('translation.http_client')
     async def test_upload_translation_timeout_marks_job_failed(self, mock_client, sample_xliff):
@@ -392,6 +402,7 @@ class TestAsyncUploadFlow:
                 tmp_file.write(sample_xliff.encode())
                 tmp_path = tmp_file.name
 
+            job_id = None
             try:
                 with open(tmp_path, 'rb') as f:
                     upload_resp = await ac.post(
@@ -412,8 +423,7 @@ class TestAsyncUploadFlow:
             finally:
                 app_module.settings.max_retries = original_retries
                 os.unlink(tmp_path)
-                if os.path.exists("uploads/timeout_async.xlf"):
-                    os.unlink("uploads/timeout_async.xlf")
+                remove_job_files(job_id)
 
 
 # Test Download Endpoint
@@ -421,23 +431,29 @@ class TestDownloadEndpoint:
     """Tests for the download route."""
 
     def test_download_existing_file(self, client):
-        """Test downloading an existing file."""
+        """The owning session downloads its job's file by job id."""
         test_content = b'<?xml version="1.0"?><xliff></xliff>'
-        os.makedirs("processed", exist_ok=True)
-        with open("processed/test_download.xlf", "wb") as f:
+        client.get("/")  # pick up a session cookie
+        job_id = str(uuid.uuid4())
+        job_dir = os.path.join(settings.processed_folder, job_id)
+        os.makedirs(job_dir)
+        with open(os.path.join(job_dir, "translated_test_download.xlf"), "wb") as f:
             f.write(test_content)
+        jobs[job_id] = {"status": "completed",
+                        "session_id": client.cookies.get(history.SESSION_COOKIE_NAME)}
 
         try:
-            response = client.get("/download/test_download.xlf")
+            response = client.get(f"/download/{job_id}")
             assert response.status_code == 200
             assert response.content == test_content
+            assert "translated_test_download.xlf" in response.headers["content-disposition"]
         finally:
-            if os.path.exists("processed/test_download.xlf"):
-                os.unlink("processed/test_download.xlf")
+            jobs.pop(job_id, None)
+            remove_job_files(job_id)
 
     def test_download_nonexistent_file(self, client):
         """Test downloading a file that doesn't exist."""
-        response = client.get("/download/nonexistent.xlf")
+        response = client.get(f"/download/{uuid.uuid4()}")
         assert response.status_code == 404
         assert "not found" in response.json()["detail"].lower()
 
@@ -692,6 +708,7 @@ class TestErrorHandling:
             tmp_file.flush()
             tmp_path = tmp_file.name
 
+        data = {}
         try:
             with open(tmp_path, 'rb') as f:
                 response = client.post(
@@ -701,11 +718,11 @@ class TestErrorHandling:
 
             # Upload returns 200 immediately; error surfaces via progress endpoint
             assert response.status_code == 200
-            assert "job_id" in response.json()
+            data = response.json()
+            assert "job_id" in data
         finally:
             os.unlink(tmp_path)
-            if os.path.exists("uploads/error_test.xlf"):
-                os.unlink("uploads/error_test.xlf")
+            remove_job_files(data.get("job_id"))
 
 
 # Test Path Validation
@@ -788,7 +805,9 @@ class TestInternalErrorsStayInternal:
 
     def test_upload_failure_hides_exception_text(self, client, sample_xliff, caplog):
         secret = "/app/uploads/very/secret/path"
-        with patch("app.uuid.uuid4", side_effect=OSError(f"[Errno 63] File name too long: '{secret}'")):
+        # Fail inside the handler's try block: the job id is minted before it (#183),
+        # so the job directory creation is the first filesystem step that can raise.
+        with patch("app.os.makedirs", side_effect=OSError(f"[Errno 63] File name too long: '{secret}'")):
             response = client.post(
                 "/upload", files={"file": ("leak_test.xlf", sample_xliff.encode(), "application/xml")}
             )

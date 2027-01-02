@@ -1,8 +1,8 @@
 """Translation pipeline: placeholder masking, LibreTranslate calls, XLIFF processing."""
-import os
 import re
 import html
 import time
+import uuid
 import logging
 import asyncio
 import xml.etree.ElementTree as ET  # nosec B405 - Only used for writing XML, not parsing
@@ -25,6 +25,18 @@ http_client: Optional[httpx.AsyncClient] = None
 
 # In-memory job store: job_id -> job state dict
 jobs: Dict[str, Dict[str, Any]] = {}
+
+
+def is_job_id(value: Any) -> bool:
+    """Report whether a value is a job id exactly as /upload issues them (canonical UUID4 text).
+
+    Job ids double as per-job directory names under uploads/ and processed/
+    (#183), so anything else is never allowed near the filesystem.
+    """
+    try:
+        return str(uuid.UUID(value, version=4)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def finish_job(job_id: str, status: str) -> None:
@@ -421,7 +433,7 @@ async def translate_xliff_with_progress(
 
         _write_xliff(root, output_file)
         finish_job(job_id, "completed")
-        jobs[job_id]["download_url"] = f"/download/{os.path.basename(output_file)}"
+        jobs[job_id]["download_url"] = f"/download/{job_id}"
         logger.info("Job %s: completed successfully", job_id)
 
     except asyncio.CancelledError:
