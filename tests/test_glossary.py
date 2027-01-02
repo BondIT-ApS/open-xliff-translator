@@ -311,6 +311,77 @@ class TestMaskGlossary:
         assert count == 2
 
 
+class TestMaskGlossaryLiteralTextOnly:
+    """Terms match literal text only, never sentinel tags or entities (#189)."""
+
+    @pytest.mark.parametrize(
+        "term, text",
+        [
+            ("x0", "Hello %s"),
+            ("x0", "%s and %d"),
+            ("x1", "%s and %d"),
+            ("x1", "{a} {b} {c}"),
+            ("amp", "Tom & Jerry"),
+            ("lt", "a < b"),
+            ("gt", "a > b"),
+            ("quot", "Say &quot;hi&quot;"),
+            ("amp", "Literal &amp; entity"),
+            ("nbsp", "Keep&nbsp;together"),
+            ("x27", "It&#x27;s"),
+        ],
+    )
+    def test_markup_is_never_altered(self, conn, term, text):
+        glossary.create_term(conn, "da", term, "ZZZ")
+        result, count = _round_trip(conn, text)
+        assert result == text
+        assert count == 0
+
+    def test_term_next_to_placeholder_still_matches(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        glossary.create_term(conn, "da", "x0", "ZZZ")
+        result, count = _round_trip(conn, "Ban %s")
+        assert result == "Bloker %s"
+        assert count == 1
+
+    def test_term_touching_placeholder_still_matches(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        assert _round_trip(conn, "%sBan%d")[0] == "%sBloker%d"
+
+    def test_terms_next_to_entity_still_match(self, conn):
+        glossary.create_term(conn, "da", "Tom", "Tommy")
+        glossary.create_term(conn, "da", "Jerry", "Jerrik")
+        glossary.create_term(conn, "da", "amp", "ZZZ")
+        result, count = _round_trip(conn, "Tom & Jerry")
+        assert result == "Tommy & Jerrik"
+        assert count == 2
+
+    def test_term_touching_entity_still_matches(self, conn):
+        glossary.create_term(conn, "da", "Tom", "Tommy")
+        assert _round_trip(conn, "Tom&Jerry <Tom>")[0] == "Tommy&Jerry <Tommy>"
+
+    def test_literal_word_matching_a_sentinel_name_still_matches(self, conn):
+        glossary.create_term(conn, "da", "x0", "ZZZ")
+        result, count = _round_trip(conn, "Model X0 with %s")
+        assert result == "Model ZZZ with %s"
+        assert count == 1
+
+    def test_sentinel_indices_stay_in_sequence(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        masked, originals = mask_placeholders("%s Ban & %d Ban")
+        compiled = glossary.get_compiled(conn, "da")
+        masked, count = glossary.mask_glossary(masked, compiled, originals)
+        assert masked == "<x0></x0> <x2></x2> &amp; <x1></x1> <x3></x3>"
+        assert originals == ["%s", "%d", "Bloker", "Bloker"]
+        assert count == 2
+
+    def test_casing_and_match_case_survive_around_markup(self, conn):
+        glossary.create_term(conn, "da", "ban", "bloker")
+        glossary.create_term(conn, "da", "IT", "IT", match_case=True)
+        result, count = _round_trip(conn, "BAN %s & IT <it>")
+        assert result == "BLOKER %s & IT <it>"
+        assert count == 2
+
+
 
 class TestTranslateTextIntegration:
     """translate_text applies overrides and never drops them."""

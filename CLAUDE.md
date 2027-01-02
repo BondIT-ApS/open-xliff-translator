@@ -220,6 +220,13 @@ rows), longest-match-first, word-bounded by lookarounds, case-insensitive with
 casing carried to the target. Rows with `match_case` match exact casing and emit
 their target verbatim.
 
+Terms snap onto **literal text only**. `mask_glossary` splits the masked string
+into sentinel tags, entities (`&amp;`, and escaped source entities such as
+`&amp;quot;`) and the text runs between them, and matches only the runs — so a
+row like `x0` or `amp` can never chew through a placeholder or an escaped
+character (#189). Markup is a non-word boundary, so `Ban %s` and `Tom & Jerry`
+still match.
+
 `translate_text` returns a `TranslationResult`, **not a `str`** — every return
 path must run restoration, including the no-translatable-text early return and
 the post-retry fallback, or overrides are silently dropped exactly when the

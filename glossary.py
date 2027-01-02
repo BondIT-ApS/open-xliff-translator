@@ -296,13 +296,25 @@ def substitute(compiled: CompiledGlossary, matched: str) -> Optional[str]:
     return apply_case(matched, term.target_term)
 
 
+# Markup that mask_placeholders leaves in its output: sentinel tags (the only
+# '<' left once the text is escaped), the entities html.escape produced, and an
+# escaped entity the source itself carried (&amp;quot;). None of it is literal
+# text, so terms are matched only in the runs between these spans.
+_MARKUP_PATTERN = re.compile(
+    r"<[^<>]*>|&(?:amp;)?(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"
+)
+
+
 def mask_glossary(
     text: str, compiled: CompiledGlossary, originals: list
 ) -> tuple[str, int]:
     """Replace glossary terms with sentinel tags, appending replacements.
 
-    Runs on text that mask_placeholders has already escaped and masked, so a
-    term can never match inside a placeholder. Replacements are appended to the
+    Runs on text that mask_placeholders has already escaped and masked. Terms
+    are matched only in literal text runs, never inside a sentinel tag or an
+    entity, so a term such as 'x0' or 'amp' cannot corrupt a placeholder or an
+    escaped character. Markup on either side of a run is a non-word boundary,
+    exactly as the lookarounds saw it before. Replacements are appended to the
     same `originals` list the placeholders use, continuing the index counter,
     so restore_placeholders handles both uniformly.
 
@@ -325,7 +337,14 @@ def mask_glossary(
         count += 1
         return f"<x{index}></x{index}>"
 
-    return compiled.pattern.sub(_replace, text), count
+    pieces = []
+    start = 0
+    for markup in _MARKUP_PATTERN.finditer(text):
+        pieces.append(compiled.pattern.sub(_replace, text[start:markup.start()]))
+        pieces.append(markup.group(0))
+        start = markup.end()
+    pieces.append(compiled.pattern.sub(_replace, text[start:]))
+    return "".join(pieces), count
 
 
 CSV_COLUMNS = ["source_term", "target_term", "match_case", "enabled", "note"]
