@@ -56,6 +56,9 @@ Just like assembling a LEGO masterpiece, we've crafted a solution that transform
     **Available Configuration Options:**
     - `LOG_LEVEL`: Logging verbosity (DEBUG, INFO, WARNING, ERROR, CRITICAL)
     - `APP_PORT`: FastAPI application port (default: 5003)
+    - `APP_BIND_ADDRESS`: Host interface the app port is published on (default: `127.0.0.1`)
+    - `FORWARDED_ALLOW_IPS`: Reverse proxy addresses trusted for `X-Forwarded-*` headers (see [Running behind Caddy](#-running-behind-caddy---the-front-door-brick))
+    - `COOKIE_SECURE`: Force the `Secure` flag on the history cookie (default: follows the request scheme)
     - `UPLOAD_FOLDER` / `PROCESSED_FOLDER`: File storage directories
     - `LIBRETRANSLATE_URL`: Translation service endpoint
     - `DEFAULT_TARGET_LANGUAGE`: Default translation target (ISO 639-1 code, default: da)
@@ -80,7 +83,67 @@ Just like assembling a LEGO masterpiece, we've crafted a solution that transform
     - **API Documentation (Swagger)**: http://localhost:5003/docs
     - **API Documentation (ReDoc)**: http://localhost:5003/redoc
     - **Health Check**: http://localhost:5003/health
-    - **LibreTranslate**: http://localhost:5002
+
+    The app port is published on `127.0.0.1` only, and LibreTranslate is not
+    published at all -- the app reaches it over the compose network. Nothing
+    can walk around the front door.
+
+### 🚪 Running behind Caddy - The Front Door Brick
+
+In production the translator sits behind a reverse proxy such as Caddy, which
+terminates TLS. Out of the box the app trusts **no external proxy**: every
+request appears to come from the proxy's address over plain HTTP. That means
+one shared rate-limit bucket for all users, and a history cookie without the
+`Secure` flag. Tell uvicorn which proxy to believe with `FORWARDED_ALLOW_IPS`:
+
+1. **Point Caddy at the loopback-bound port** (Caddy on the same host):
+    ```caddyfile
+    translate.example.com {
+        reverse_proxy 127.0.0.1:5003
+    }
+    ```
+    Caddy sets `X-Forwarded-For` and `X-Forwarded-Proto` itself, and by default
+    it replaces any client-supplied values instead of passing them through.
+
+2. **Find the address Caddy connects from, as the container sees it.** A
+   connection to a published port arrives from the compose network's gateway:
+    ```bash
+    docker inspect open-xliff-translator \
+      -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+    # e.g. 172.18.0.1
+    ```
+    If Caddy runs as a container on a shared Docker network instead, use
+    Caddy's container address (or that network's subnet, e.g. `172.18.0.0/16`).
+
+3. **Trust exactly that address** in `.env`, then recreate the container:
+    ```bash
+    FORWARDED_ALLOW_IPS=172.18.0.1
+    # Optional belt-and-braces for HTTPS-only deployments:
+    COOKIE_SECURE=true
+    ```
+    ```bash
+    docker-compose up -d
+    ```
+
+Only peers listed in `FORWARDED_ALLOW_IPS` may set the client address and
+scheme, and uvicorn takes the **rightmost untrusted** `X-Forwarded-For` hop --
+the address Caddy actually saw -- so a forged leftmost entry changes nothing.
+Avoid `FORWARDED_ALLOW_IPS=*` unless the port is reachable by the proxy alone.
+
+> **Migrating from `RATE_LIMIT_TRUST_FORWARDED_FOR`:** that setting trusted the
+> leftmost `X-Forwarded-For` entry, which any client can forge. It is now
+> deprecated and ignored (a warning is logged at startup while it is `true`).
+> Remove it and set `FORWARDED_ALLOW_IPS` as above.
+
+**Local development without Docker for the app?** LibreTranslate is no longer
+published, so add a `docker-compose.override.yml` to reach it on
+`http://localhost:5002`:
+```yaml
+services:
+  libretranslate:
+    ports:
+      - "127.0.0.1:5002:5000"
+```
 
 ## 🎮 Usage - Playing with Your Creation
 

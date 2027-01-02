@@ -39,7 +39,15 @@ class Settings(BaseSettings):
     rate_limit_default: str = "120/minute"
     rate_limit_upload: str = "5/minute"
     rate_limit_storage_uri: str = "memory://"
+    # Deprecated and ignored (issue #187): it trusted the client-supplied
+    # leftmost X-Forwarded-For entry. uvicorn now resolves the client from
+    # trusted proxies only -- configure FORWARDED_ALLOW_IPS instead. Kept so an
+    # existing .env still loads and install_middleware() can warn about it.
     rate_limit_trust_forwarded_for: bool = False
+
+    # History session cookie. Secure follows the resolved request scheme
+    # (https behind a proxy listed in FORWARDED_ALLOW_IPS); true forces it on.
+    cookie_secure: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",
