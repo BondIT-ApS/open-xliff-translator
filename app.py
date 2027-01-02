@@ -471,7 +471,7 @@ async def history_session_middleware(request: Request, call_next):
         history.set_session_cookie(
             response,
             session_id,
-            secure=request.url.scheme == "https",
+            secure=settings.cookie_secure or request.url.scheme == "https",
             retention_days=settings.file_retention_days,
         )
     return response

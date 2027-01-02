@@ -40,7 +40,8 @@ docker-compose down
 - API Documentation (Swagger): http://localhost:5003/docs
 - API Documentation (ReDoc): http://localhost:5003/redoc
 - Health Check: http://localhost:5003/health
-- LibreTranslate API: http://localhost:5002
+- LibreTranslate API: not published (compose network only; publish via a
+  `docker-compose.override.yml` for local non-Docker dev — see README)
 
 ### Linting
 
@@ -163,15 +164,24 @@ pytest --cov-report=html
 ### Docker Architecture
 
 **docker-compose.yml** defines two services:
-- `open-xliff-translator`: FastAPI app with Uvicorn (port 5003)
+- `open-xliff-translator`: FastAPI app with Uvicorn (port 5003, published on
+  `${APP_BIND_ADDRESS:-127.0.0.1}` only, so traffic goes through the reverse proxy)
+  - uvicorn runs with `--proxy-headers --forwarded-allow-ips "$FORWARDED_ALLOW_IPS"`
+    (default `127.0.0.1,::1`, i.e. no external proxy). Client address and scheme are
+    resolved **only** for those peers, using the rightmost untrusted hop. The rate
+    limiter keys on `request.client.host` and never parses `X-Forwarded-For` itself;
+    the cookie's `Secure` follows `request.url.scheme` (or `COOKIE_SECURE=true`).
+    `RATE_LIMIT_TRUST_FORWARDED_FOR` is deprecated and ignored (#187).
   - Depends on LibreTranslate service (waits for healthy status)
   - Environment: `LOG_LEVEL=INFO`, `PYTHONUNBUFFERED=1`
   - Volumes: `openxliff_uploads`, `openxliff_processed`, `openxliff_data` (SQLite —
     without it the database is lost on every image rebuild)
   - Health check: Curls `/health` endpoint every 30s
-- `libretranslate`: Translation engine (port 5002, internal 5000)
+- `libretranslate`: Translation engine (internal port 5000, **not published**),
+  image pinned to a release tag
   - Only loads English and Danish models (`LT_LOAD_ONLY=en,da`)
   - Health check: Curls `/languages` endpoint every 30s
+- Both services carry `deploy.resources.limits` (CPU and memory)
 
 ### Async Architecture
 

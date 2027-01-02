@@ -92,4 +92,10 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 # FastAPI lifespan shutdown never ran: the SQLite connection was killed rather
 # than closed, the httpx client was never released, and the cleanup task was
 # never cancelled. The `sh -c` wrapper is still needed to expand APP_PORT.
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${APP_PORT:-5003}"]
+#
+# Proxy headers (issue #187): X-Forwarded-For / X-Forwarded-Proto are honoured
+# ONLY from peers listed in FORWARDED_ALLOW_IPS. The default is the container's
+# own loopback, i.e. no external proxy is trusted. Behind Caddy, set it to the
+# address Caddy connects from (see README) so the rate limiter sees real clients
+# and the session cookie is marked Secure.
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${APP_PORT:-5003} --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}\""]
