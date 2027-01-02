@@ -6,6 +6,8 @@ issue #146 (rate limiting, /health exemption, 429 with Retry-After).
 """
 import os
 import re
+import shutil
+import uuid
 
 import pytest
 from fastapi import FastAPI
@@ -15,6 +17,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.wrappers import Limit
 from starlette.requests import Request
 
+import history
 import middleware
 from app import app
 from middleware import (
@@ -33,6 +36,7 @@ from middleware import (
     retry_after_seconds,
 )
 from settings import settings
+from translation import jobs
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -102,18 +106,23 @@ class TestSecurityHeaders:
 
     def test_headers_on_file_download_response(self, client):
         """A streamed FileResponse download carries all four headers."""
-        os.makedirs(settings.processed_folder, exist_ok=True)
-        file_path = os.path.join(settings.processed_folder, "headers_probe.xlf")
-        with open(file_path, "w", encoding="utf-8") as handle:
+        client.get("/")  # pick up the session cookie that owns the job
+        job_id = str(uuid.uuid4())
+        job_dir = os.path.join(settings.processed_folder, job_id)
+        os.makedirs(job_dir)
+        with open(os.path.join(job_dir, "translated_headers_probe.xlf"), "w", encoding="utf-8") as handle:
             handle.write("<xliff></xliff>")
+        jobs[job_id] = {"status": "completed",
+                        "session_id": client.cookies.get(history.SESSION_COOKIE_NAME)}
         try:
-            response = client.get("/download/headers_probe.xlf")
+            response = client.get(f"/download/{job_id}")
             assert response.status_code == 200
             assert response.headers["content-type"].startswith("application/xml")
             assert_security_headers(response)
             assert response.headers["content-security-policy"] == APP_CSP
         finally:
-            os.remove(file_path)
+            jobs.pop(job_id, None)
+            shutil.rmtree(job_dir, ignore_errors=True)
 
     def test_headers_on_static_assets(self, client):
         """The externalised CSS and JS are served and carry the headers."""

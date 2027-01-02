@@ -95,19 +95,22 @@ It's like building with LEGO - simple steps that create something amazing!
 
 ### API Usage
 
+Each translation is its own brick: it is stored under its job id, and only the
+browser session that uploaded it can download it. Keep the session cookie in a
+cookie jar (`-c`/`-b`) across the calls:
+
 ```bash
 # Upload and translate a file
-curl -X POST http://localhost:5003/upload \
+curl -c jar.txt -b jar.txt -X POST http://localhost:5003/upload \
   -F "file=@your-file.xlf"
+# → {"message": "Translation started", "job_id": "<job_id>"}
 
-# Response:
-# {
-#   "message": "File processed successfully",
-#   "download_url": "/download/translated_your-file.xlf"
-# }
+# Poll progress until "status" is "completed"
+curl -b jar.txt http://localhost:5003/progress/<job_id>
+# → {..., "download_url": "/download/<job_id>"}
 
-# Download the translated file
-curl -O http://localhost:5003/download/translated_your-file.xlf
+# Download the translated file (saved as translated_your-file.xlf)
+curl -b jar.txt -OJ http://localhost:5003/download/<job_id>
 
 # Check service health
 curl http://localhost:5003/health

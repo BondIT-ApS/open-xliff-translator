@@ -3,9 +3,9 @@ Session-scoped download history (issue #28).
 
 Identity is an anonymous session cookie: an opaque random id scoped to the
 browser, with no accounts and no login. It selects *which* history to show and
-nothing more — it is not an authentication credential, so nothing more
-sensitive than a list of files this instance already stores may ever be gated
-on it.
+which translations the browser may download (#183): a job's files are served
+only to the session that uploaded them. Nothing beyond the session's own files
+may ever be gated on it — it is not an account credential.
 
 That ambient authority is kept harmless by the surface being read-only: list
 and re-download, no delete, no mutation driven by the caller. A forged
@@ -44,7 +44,8 @@ VIEW_AVAILABLE = "available"
 VIEW_EXPIRED = "expired"
 VIEW_UNAVAILABLE = "unavailable"
 
-# The translated file is written as "translated_<original>" by the upload route.
+# The translated file is written as "<processed>/<job_id>/translated_<original>"
+# by the upload route (#183).
 TRANSLATED_PREFIX = "translated_"
 
 # Newly generated ids are URL-safe base64; the bound is generous enough to keep
@@ -119,6 +120,14 @@ def record_job(
     conn.commit()
 
 
+def session_for_job(conn: sqlite3.Connection, job_id: str) -> Optional[str]:
+    """Return the session that recorded a job, or None if no row exists."""
+    row = conn.execute(
+        "SELECT session_id FROM translations WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    return row["session_id"] if row else None
+
+
 def reconcile(
     conn: sqlite3.Connection,
     jobs: Dict[str, Dict[str, Any]],
@@ -150,14 +159,16 @@ def reconcile(
 
         status = job.get("status")
         if status == "completed":
-            translated = os.path.basename(job.get("download_url") or "")
-            original = (
+            # Each job lives in its own directory (#183); the names are taken
+            # from the job store, never from the download URL.
+            translated = os.path.basename(job.get("translated_filename") or "")
+            original = job.get("original_filename") or (
                 translated[len(TRANSLATED_PREFIX):]
                 if translated.startswith(TRANSLATED_PREFIX)
                 else translated
             )
-            file_path = os.path.join(processed_folder, translated)
-            size = os.path.getsize(file_path) if translated and os.path.exists(file_path) else None
+            file_path = os.path.join(processed_folder, row["job_id"], translated)
+            size = os.path.getsize(file_path) if translated and os.path.isfile(file_path) else None
             conn.execute(
                 """
                 UPDATE translations
@@ -198,10 +209,10 @@ def _entry(
         if now >= expires:
             status = VIEW_EXPIRED
         else:
-            path = resolve_path(translated) if translated else None
+            path = resolve_path(row["job_id"])
             if path and os.path.exists(path):
                 status = VIEW_AVAILABLE
-                download_url = f"/download/{translated}"
+                download_url = f"/download/{row['job_id']}"
             else:
                 status = VIEW_UNAVAILABLE
 
@@ -234,10 +245,10 @@ def list_history(
     Return the newest rows belonging to one session, most recent first.
 
     Ownership is enforced in SQL, so a row of another session is never loaded,
-    let alone filtered out later. ``resolve_path`` maps a stored filename to a
-    validated path inside the processed folder (or None if it fails that
-    validation) — the caller supplies it so history reuses the download
-    route's own path handling instead of repeating it.
+    let alone filtered out later. ``resolve_path`` maps a job id to its
+    translated file inside the processed folder (or None if there is none) —
+    the caller supplies it so history reuses the download route's own lookup
+    instead of repeating it.
     """
     rows = conn.execute(
         """

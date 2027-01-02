@@ -1,4 +1,5 @@
 import os
+import secrets
 import uuid
 import logging
 import asyncio
@@ -129,6 +130,58 @@ def validate_path_in_directory(file_path: str, allowed_directory: str) -> bool:
         return False
 
 
+def job_storage_name(filename: str) -> str:
+    """
+    Sanitised name an upload is stored under inside its job directory.
+
+    Names made only of non-ASCII characters sanitise to a bare ``xlf``; those
+    fall back to ``unnamed.xlf`` so the download still carries the suffix.
+    """
+    safe = secure_filename(filename)
+    return safe if safe.endswith(".xlf") else "unnamed.xlf"
+
+
+def job_output_path(job_id: str) -> Optional[str]:
+    """
+    Resolve a job id to its translated file in ``processed/<job_id>/``, or None.
+
+    Shared by the download route and history, so a history entry is only ever
+    linked when /download would actually serve that same file. Only a
+    canonical job id is ever joined onto the processed folder.
+    """
+    if not translation.is_job_id(job_id):
+        return None
+    job_dir = os.path.join(settings.processed_folder, job_id)
+    if not validate_path_in_directory(job_dir, settings.processed_folder):
+        return None
+    try:
+        names = sorted(os.listdir(job_dir))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(job_dir, name)
+        if name.startswith("translated_") and os.path.isfile(path) and not os.path.islink(path):
+            return path
+    return None
+
+
+def job_owner(job_id: str) -> Optional[str]:
+    """
+    Return the session id that created a job, or None if it is unknown.
+
+    The in-memory job store answers while the job is fresh; the history table
+    answers once the job has been evicted or the process restarted.
+    """
+    owner = jobs.get(job_id, {}).get("session_id")
+    if owner:
+        return owner
+    try:
+        return history.session_for_job(db.get_connection(), job_id)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("Could not look up the owner of job %s: %s", job_id, e)
+        return None
+
+
 # Routes
 @app.get("/", response_class=HTMLResponse)
 async def index():
@@ -156,8 +209,13 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         logger.warning("Invalid file extension: %s", file.filename)
         raise HTTPException(status_code=400, detail="Only .xlf files are allowed")
 
-    filename = secure_filename(file.filename)
-    file_path = os.path.join(settings.upload_folder, filename)
+    # Every job is stored under its own directory, keyed by a server-issued id
+    # (#183). The client's filename never picks a path on its own: it is only
+    # kept, sanitised, as the name inside the job directory and as the
+    # Content-Disposition name of the download.
+    job_id = str(uuid.uuid4())
+    filename = job_storage_name(file.filename)
+    file_path = os.path.join(settings.upload_folder, job_id, filename)
 
     # Validate path to prevent directory traversal
     if not validate_path_in_directory(file_path, settings.upload_folder):
@@ -165,25 +223,26 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Invalid file path")
 
     # Enforce the size limit and validate XLIFF structure before anything is
-    # written to uploads/ and before a job id exists, so a rejected upload
-    # leaves no file and nothing for the caller to poll.
+    # written to uploads/ and before the job is registered, so a rejected
+    # upload leaves no file and nothing for the caller to poll.
     content = await validate_upload(file, request.headers.get("content-length"))
 
     try:
-        # Save validated file
-        logger.info("Saving uploaded file: %s", filename)
-        with open(file_path, "wb") as f:
-            f.write(content)
-
         translated_filename = secure_filename(f"translated_{filename}")
-        output_file = os.path.join(settings.processed_folder, translated_filename)
+        output_file = os.path.join(settings.processed_folder, job_id, translated_filename)
 
         # Validate output path to prevent directory traversal
         if not validate_path_in_directory(output_file, settings.processed_folder):
             logger.error("Path traversal attempt in output path: %s", output_file)
             raise HTTPException(status_code=400, detail="Invalid output path")
 
-        job_id = str(uuid.uuid4())
+        # Save validated file
+        logger.info("Saving uploaded file for job %s: %s", job_id, filename)
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        with open(file_path, "wb") as f:
+            f.write(content)
+
         jobs[job_id] = {
             "status": "pending",
             "completed": 0,
@@ -192,6 +251,12 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "download_url": None,
             "error": None,
             "task": None,
+            "original_filename": filename,
+            "translated_filename": translated_filename,
+            # The browser session that may download the result. The history
+            # middleware records the same id durably; this copy keeps the
+            # owner known even if that best-effort write fails.
+            "session_id": getattr(request.state, "history_session_id", None),
         }
         task = asyncio.create_task(
             translate_xliff_with_progress(job_id, file_path, output_file, settings.default_target_language)
@@ -246,25 +311,31 @@ async def cancel_job(job_id: str):
     return JSONResponse(content={"message": "Cancellation requested"})
 
 
-@app.get("/download/{filename}")
-async def download_file(filename: str):
-    """Download translated XLIFF file."""
-    safe_filename = secure_filename(filename)
-    file_path = os.path.join(settings.processed_folder, safe_filename)
+@app.get("/download/{job_id}")
+async def download_file(request: Request, job_id: str):
+    """
+    Download a job's translated XLIFF file.
 
-    # Validate path to prevent directory traversal
-    if not validate_path_in_directory(file_path, settings.processed_folder):
-        logger.error("Path traversal attempt in download: %s", file_path)
-        raise HTTPException(status_code=400, detail="Invalid file path")
-
-    # Ensure the file exists before attempting to send it
-    if not os.path.exists(file_path):
-        logger.warning("Download requested for non-existent file: %s", safe_filename)
+    Only the browser session that uploaded the job may download it (#183).
+    A missing job, a missing file and someone else's job all answer the same
+    404, so the route never confirms that a job id exists.
+    """
+    session_id = request.cookies.get(history.SESSION_COOKIE_NAME)
+    owner = job_owner(job_id) if translation.is_job_id(job_id) else None
+    is_owner = (
+        bool(owner)
+        and history.is_valid_session_id(session_id)
+        and secrets.compare_digest(owner, session_id)
+    )
+    file_path = job_output_path(job_id) if is_owner else None
+    if not file_path:
+        logger.warning("Download refused or file missing for job %r", job_id)
         raise HTTPException(status_code=404, detail="File not found")
 
-    logger.info("Serving file for download: %s", safe_filename)
+    download_name = os.path.basename(file_path)
+    logger.info("Serving file for download: job %s (%s)", job_id, download_name)
     return FileResponse(
-        path=file_path, filename=safe_filename, media_type="application/xml"
+        path=file_path, filename=download_name, media_type="application/xml"
     )
 
 
@@ -347,11 +418,12 @@ async def health_check():
 
 # ── Download history (issue #28) ─────────────────────────────────────────────
 # Identity is an anonymous session cookie: an opaque random id scoped to the
-# browser, no accounts and no login. It says which history to show and nothing
-# else — it is never an authentication credential.
+# browser, no accounts and no login. It says which history to show and which
+# of this instance's translations the browser may download (#183) — nothing
+# else; it is never an account credential.
 #
 # The surface is read-only on purpose: list, and re-download through the
-# existing /download route. There is no delete endpoint, so a forged
+# existing /download/{job_id} route. There is no delete endpoint, so a forged
 # cross-site request has nothing to act on. Adding one later would make real
 # CSRF protection mandatory (see the decision recorded on issue #28).
 #
@@ -389,24 +461,6 @@ class HistoryResponse(BaseModel):
     retention_days: int
 
 
-def history_processed_path(filename: str) -> Optional[str]:
-    """
-    Resolve a stored filename to a path inside the processed folder, or None.
-
-    Applies exactly the checks the download route applies, so a history entry
-    is only ever linked when /download would actually serve that same file.
-    """
-    if not filename:
-        return None
-    safe_filename = secure_filename(filename)
-    if safe_filename != filename:
-        return None
-    file_path = os.path.join(settings.processed_folder, safe_filename)
-    if not validate_path_in_directory(file_path, settings.processed_folder):
-        return None
-    return file_path
-
-
 @app.middleware("http")
 async def history_session_middleware(request: Request, call_next):
     """
@@ -422,6 +476,9 @@ async def history_session_middleware(request: Request, call_next):
     issue_cookie = not history.is_valid_session_id(session_id)
     if issue_cookie:
         session_id = history.new_session_id()
+    # The upload route records this id as the job's owner, so a first-visit
+    # upload is owned by the very cookie this response is about to issue.
+    request.state.history_session_id = session_id
 
     response = await call_next(request)
     path = request.url.path
@@ -466,7 +523,7 @@ async def history_session_middleware(request: Request, call_next):
 
 @app.get("/api/history", response_model=HistoryResponse)
 async def get_history(request: Request):
-    """List this session's translations. Re-download uses /download/{filename}."""
+    """List this session's translations. Re-download uses /download/{job_id}."""
     retention_days = settings.file_retention_days
     session_id = request.cookies.get(history.SESSION_COOKIE_NAME)
     if not history.is_valid_session_id(session_id):
@@ -480,7 +537,7 @@ async def get_history(request: Request):
             connection,
             session_id,
             retention_days=retention_days,
-            resolve_path=history_processed_path,
+            resolve_path=job_output_path,
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.warning("History listing unavailable: %s", e)

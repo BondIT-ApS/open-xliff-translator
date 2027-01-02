@@ -126,7 +126,7 @@ pytest --cov-report=html
    - Routes:
      - `GET /`: Serves the HTML interface
      - `POST /upload`: File upload and processing endpoint
-     - `GET /download/{filename}`: Download translated files
+     - `GET /download/{job_id}`: Download a job's translated file (owning session only)
      - `GET /health`: Health check for monitoring
      - `GET /docs`: Auto-generated Swagger API documentation
      - `GET /redoc`: Auto-generated ReDoc API documentation
@@ -137,8 +137,8 @@ pytest --cov-report=html
    - Accessed via internal Docker network at `http://libretranslate:5000/translate`
 
 3. **File Structure**
-   - `/uploads`: Temporary storage for uploaded XLIFF files
-   - `/processed`: Storage for translated XLIFF files
+   - `/uploads/<job_id>/`: Temporary storage for uploaded XLIFF files
+   - `/processed/<job_id>/`: Storage for translated XLIFF files
    - `/data`: SQLite database
    - `/templates/index.html`: Web interface; behaviour in `/static/app.js`, styling in `/static/style.css`
    - All three directories are Docker volumes for persistence
@@ -146,7 +146,7 @@ pytest --cov-report=html
 ### XLIFF Processing Flow
 
 1. User uploads `.xlf` file via web interface
-2. FastAPI saves file securely using `secure_filename()` to `/uploads`
+2. FastAPI saves file securely using `secure_filename()` to `/uploads/<job_id>/`
 3. `translate_xliff_with_progress()` parses XML using `defusedxml` (secure against XXE)
 4. For each `<trans-unit>`:
    - Extracts `<source>` text
@@ -156,7 +156,7 @@ pytest --cov-report=html
    - Restores the original placeholders via `restore_placeholders()`
    - Creates or updates `<target>` element
    - Sets `state="needs-review-translation"` attribute for Transifex compatibility
-5. Writes translated XLIFF to `/processed` with `translated_` prefix
+5. Writes translated XLIFF to `/processed/<job_id>/` with `translated_` prefix
 6. Returns JSON response with download URL
 
 ### Docker Architecture
@@ -280,7 +280,10 @@ stage (pip and compilers) is unaffected and stays cached.
 
 - **XML Parsing**: Always use `defusedxml.ElementTree` for parsing XLIFF files to prevent XXE attacks
 - **File Handling**: Use custom `secure_filename()` function for all user-provided filenames
-- **File Download**: Verify file existence before serving
+- **File Download**: Served by job id, only to the session cookie that uploaded
+  the job (`xliff_history_session`); anything else — unknown id, missing file,
+  another session's job — is the same 404. The client filename is only ever the
+  name inside the job directory and the `Content-Disposition` name (#183)
 - **Path Traversal Prevention**: `secure_filename()` strips path components and sanitizes special characters
 - **Input Validation**: Pydantic models validate all request payloads
 - **File Extension Validation**: Only `.xlf` files allowed for upload
