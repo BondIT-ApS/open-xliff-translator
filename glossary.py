@@ -296,13 +296,25 @@ def substitute(compiled: CompiledGlossary, matched: str) -> Optional[str]:
     return apply_case(matched, term.target_term)
 
 
+# Markup that mask_placeholders leaves in its output: sentinel tags (the only
+# '<' left once the text is escaped), the entities html.escape produced, and an
+# escaped entity the source itself carried (&amp;quot;). None of it is literal
+# text, so terms are matched only in the runs between these spans.
+_MARKUP_PATTERN = re.compile(
+    r"<[^<>]*>|&(?:amp;)?(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"
+)
+
+
 def mask_glossary(
     text: str, compiled: CompiledGlossary, originals: list
 ) -> tuple[str, int]:
     """Replace glossary terms with sentinel tags, appending replacements.
 
-    Runs on text that mask_placeholders has already escaped and masked, so a
-    term can never match inside a placeholder. Replacements are appended to the
+    Runs on text that mask_placeholders has already escaped and masked. Terms
+    are matched only in literal text runs, never inside a sentinel tag or an
+    entity, so a term such as 'x0' or 'amp' cannot corrupt a placeholder or an
+    escaped character. Markup on either side of a run is a non-word boundary,
+    exactly as the lookarounds saw it before. Replacements are appended to the
     same `originals` list the placeholders use, continuing the index counter,
     so restore_placeholders handles both uniformly.
 
@@ -325,10 +337,32 @@ def mask_glossary(
         count += 1
         return f"<x{index}></x{index}>"
 
-    return compiled.pattern.sub(_replace, text), count
+    pieces = []
+    start = 0
+    for markup in _MARKUP_PATTERN.finditer(text):
+        pieces.append(compiled.pattern.sub(_replace, text[start:markup.start()]))
+        pieces.append(markup.group(0))
+        start = markup.end()
+    pieces.append(compiled.pattern.sub(_replace, text[start:]))
+    return "".join(pieces), count
 
 
 CSV_COLUMNS = ["source_term", "target_term", "match_case", "enabled", "note"]
+
+# Spreadsheets run a cell starting with one of these as a formula (OWASP CSV
+# injection). Export prefixes such a cell with one apostrophe; import removes it.
+# A value that already starts with apostrophes before a trigger ("'=x") is
+# prefixed too, so stripping one apostrophe on import is always exact.
+_FORMULA_LIKE = re.compile(r"'*[=+\-@\t\r]")
+_ESCAPED_FORMULA = re.compile(r"'+[=+\-@\t\r]")
+
+
+def _escape_cell(value: str) -> str:
+    return "'" + value if _FORMULA_LIKE.match(value) else value
+
+
+def _unescape_cell(value: str) -> str:
+    return value[1:] if _ESCAPED_FORMULA.match(value) else value
 
 
 def export_csv(conn: sqlite3.Connection, target_lang: Optional[str] = None) -> str:
@@ -339,11 +373,11 @@ def export_csv(conn: sqlite3.Connection, target_lang: Optional[str] = None) -> s
     for term in list_terms(conn, target_lang):
         writer.writerow(
             {
-                "source_term": term.source_term,
-                "target_term": term.target_term,
+                "source_term": _escape_cell(term.source_term),
+                "target_term": _escape_cell(term.target_term),
                 "match_case": int(term.match_case),
                 "enabled": int(term.enabled),
-                "note": term.note or "",
+                "note": _escape_cell(term.note or ""),
             }
         )
     return buffer.getvalue()
@@ -374,7 +408,14 @@ def import_csv(
 
     content = content.lstrip("﻿")
     reader = csv.DictReader(io.StringIO(content))
-    rows = list(reader)
+    try:
+        rows = list(reader)
+    except csv.Error as e:
+        logger.warning("Glossary import rejected: malformed CSV at line %d (%s)", reader.line_num, e)
+        raise InvalidTermError(
+            f"Malformed CSV near line {reader.line_num}: check quoting, and that no field"
+            f" exceeds {csv.field_size_limit()} characters"
+        ) from e
 
     imported, skipped, errors = 0, 0, []
     try:
@@ -388,11 +429,11 @@ def import_csv(
                 create_term(
                     conn,
                     target_lang,
-                    (row.get("source_term") or "").strip(),
-                    (row.get("target_term") or "").strip(),
+                    _unescape_cell((row.get("source_term") or "").strip()),
+                    _unescape_cell((row.get("target_term") or "").strip()),
                     _truthy(row.get("match_case"), False),
                     _truthy(row.get("enabled"), True),
-                    (row.get("note") or "").strip() or None,
+                    _unescape_cell((row.get("note") or "").strip()) or None,
                     commit=False,
                 )
                 imported += 1

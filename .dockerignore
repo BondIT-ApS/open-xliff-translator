@@ -34,9 +34,14 @@ LICENSE
 !.env.template
 .pylintrc
 
-# Uploads and processed files
+# Uploads, processed files and the local SQLite database. A developer's
+# database must never be baked into an image (#191).
 uploads/
 processed/
+data/
+*.db
+*.db-wal
+*.db-shm
 
 # Test artifacts
 .pytest_cache/

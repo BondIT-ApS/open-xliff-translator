@@ -68,7 +68,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # ── Incomplete-scan bookkeeping ─────────────────────────────────────
       # One helper, sourced by every scan step: records a manifest that could
@@ -121,7 +121,7 @@ jobs:
 
       - name: Setup Python
         if: steps.detect-py.outputs.present == 'true'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ steps.detect-py.outputs.python_version }}
 
@@ -131,9 +131,11 @@ jobs:
           # shellcheck disable=SC1091
           source "$RUNNER_TEMP/audit-lib.sh"
           log="$RUNNER_TEMP/tooling.log"
-          if ! { python -m pip install --upgrade pip && pip install safety pip-audit; } >"$log" 2>&1; then
+          # Scanner versions are pinned so a compromised or broken release
+          # cannot slip into the weekly run unannounced; bump them deliberately.
+          if ! { python -m pip install --upgrade pip && pip install safety==3.8.1 pip-audit==2.10.1; } >"$log" 2>&1; then
             cat "$log"
-            scan_incomplete pypi "(scanner tooling)" "pip install safety pip-audit failed" "$log"
+            scan_incomplete pypi "(scanner tooling)" "pip install safety==3.8.1 pip-audit==2.10.1 failed" "$log"
           fi
 
       # ── Python vulnerability scan (Safety AND pip-audit) ─────────────────
@@ -303,7 +305,7 @@ jobs:
 
       - name: Setup Node
         if: steps.detect-node.outputs.present == 'true'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 'lts/*'
 
@@ -730,7 +732,7 @@ jobs:
 
       - name: Find existing open report
         id: find
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const { data } = await github.rest.issues.listForRepo({
@@ -746,7 +748,7 @@ jobs:
       - name: Create or update issue (findings present)
         id: upsert
         if: steps.totals.outputs.report == 'true' && inputs.dry_run != true
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           EXISTING: ${{ steps.find.outputs.existing_number }}
         with:
@@ -794,7 +796,7 @@ jobs:
 
       - name: Close stale clean-week report
         if: steps.totals.outputs.report == 'false' && steps.find.outputs.existing_number != '' && inputs.dry_run != true
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           EXISTING: ${{ steps.find.outputs.existing_number }}
         with:
@@ -820,7 +822,7 @@ jobs:
       # they don't pile up in the backlog.
       - name: Close superseded weekly reports
         if: success() && inputs.dry_run != true
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           CURRENT: ${{ steps.upsert.outputs.current_report }}
         with:

@@ -2,13 +2,16 @@
 import asyncio
 import logging
 import os
+import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 import cleanup
+import db
 import translation
 from app import app
 from settings import settings
@@ -295,6 +298,76 @@ class TestRunCleanup:
 
         assert "old.xlf" in caplog.text
         assert "1 file" in caplog.text
+
+
+@pytest.fixture
+def history_db(tmp_path, monkeypatch):
+    """A migrated, isolated database installed as the shared connection."""
+    conn = db.connect(str(tmp_path / "history.db"))
+    monkeypatch.setattr(db, "connection", conn)
+    yield conn
+    conn.close()
+
+
+def _history_row(conn, job_id, age_days):
+    """Insert a download-history row created age_days ago, as history.py stamps it."""
+    created = (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()
+    conn.execute(
+        "INSERT INTO translations (session_id, job_id, created_at, target_language, status)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("s" * 43, job_id, created, "da", "completed"),
+    )
+    conn.commit()
+
+
+def _history_job_ids(conn):
+    return {row["job_id"] for row in conn.execute("SELECT job_id FROM translations")}
+
+
+class TestHistoryCleanup:
+    """History rows expire with the files they point at (issue #191)."""
+
+    def test_prunes_rows_older_than_retention(self, history_db):
+        _history_row(history_db, "expired", age_days=8)
+        _history_row(history_db, "ancient", age_days=90)
+        _history_row(history_db, "fresh", age_days=0)
+        _history_row(history_db, "recent", age_days=6)
+
+        removed = cleanup.cleanup_history(retention_days=7)
+
+        assert removed == 2
+        assert _history_job_ids(history_db) == {"fresh", "recent"}
+
+    def test_retention_days_defaults_to_settings(self, history_db, monkeypatch):
+        monkeypatch.setattr(settings, "file_retention_days", 1)
+        _history_row(history_db, "two-days", age_days=2)
+        _history_row(history_db, "today", age_days=0)
+
+        assert cleanup.cleanup_history() == 1
+        assert _history_job_ids(history_db) == {"today"}
+
+    def test_database_not_started_is_a_no_op(self, monkeypatch):
+        monkeypatch.setattr(db, "connection", None)
+
+        assert cleanup.cleanup_history(retention_days=7) == 0
+
+    def test_database_error_is_logged_and_tolerated(self, monkeypatch, caplog):
+        broken = MagicMock()
+        broken.execute.side_effect = sqlite3.OperationalError("database is locked")
+        monkeypatch.setattr(db, "connection", broken)
+
+        with caplog.at_level(logging.WARNING, logger="cleanup"):
+            assert cleanup.cleanup_history(retention_days=7) == 0
+
+        assert "database is locked" in caplog.text
+
+    def test_run_cleanup_prunes_history_too(self, folders, empty_jobs, history_db):
+        _history_row(history_db, "expired", age_days=30)
+        _history_row(history_db, "fresh", age_days=0)
+
+        cleanup.run_cleanup()
+
+        assert _history_job_ids(history_db) == {"fresh"}
 
 
 class TestPeriodicTask:
