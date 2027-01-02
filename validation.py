@@ -1,18 +1,24 @@
 """
 Upload validation for XLIFF files: size limits and structure checks.
 
-Every check here runs *before* the upload is written to disk and before a
-translation job id is handed out, so a rejected upload leaves no file in
-``uploads/`` and no job for the caller to poll.
+Every check here runs *before* the upload is written to ``uploads/`` and before
+a translation job id is handed out, so a rejected upload leaves no file there
+and no job for the caller to poll.
 
-The size limit is enforced twice on purpose:
+These checks run inside the route handler, which is too late to protect disk
+or CPU from an oversized request: by then Starlette has already parsed the
+multipart body and spooled the file part to a temporary file. That protection
+lives in ``body_limit.py``, which caps the raw request stream before any
+parsing (issue #186). What this module adds is an exact check on the file part
+itself, as defence in depth:
 
-1. On the declared ``Content-Length`` header, so an obviously oversized request
-   is turned away without reading the body.
-2. Again while reading, in bounded chunks, so a request with a missing,
-   unparseable, or deliberately understated header cannot slip past. A cap
-   applied after ``await file.read()`` would already have spent the memory it
-   was meant to protect.
+1. On the declared ``Content-Length`` header -- a cheap early answer for the
+   whole request, not a guard against reading it.
+2. Again while reading the spooled file part in bounded chunks, so a missing,
+   unparseable or understated header cannot slip past.
+
+Structure validation also enforces ``max_trans_units_per_job``, since each
+trans-unit costs one LibreTranslate call.
 
 XML is parsed with ``defusedxml`` only. This module parses untrusted input, and
 the codebase relies on defusedxml to prevent XXE and entity-expansion attacks.
@@ -159,11 +165,11 @@ def validate_xliff_structure(content: bytes) -> None:
     """
     Verify that the upload is a usable XLIFF document.
 
-    Three checks, each with its own message so the caller learns which one
+    Each check has its own message so the caller learns which one
     failed: the bytes parse as XML, the root element is ``<xliff>``, and at
-    least one ``<trans-unit>`` is present. Without this, any bytes named
-    ``*.xlf`` would be written to disk and given a job id for work that was
-    never viable.
+    least one ``<trans-unit>`` is present -- and no more than
+    ``max_trans_units_per_job``. Without this, any bytes named ``*.xlf`` would
+    be written to disk and given a job id for work that was never viable.
 
     Args:
         content: Raw upload bytes.
@@ -201,15 +207,25 @@ def validate_xliff_structure(content: bytes) -> None:
             ),
         )
 
-    for element in root.iter():
-        if _local_name(element.tag) == TRANS_UNIT_ELEMENT:
-            return
+    units = sum(1 for element in root.iter() if _local_name(element.tag) == TRANS_UNIT_ELEMENT)
 
-    logger.warning("Rejecting upload: XLIFF contains no <trans-unit> elements")
-    raise HTTPException(
-        status_code=422,
-        detail=f"XLIFF file contains no <{TRANS_UNIT_ELEMENT}> elements to translate.",
-    )
+    if units == 0:
+        logger.warning("Rejecting upload: XLIFF contains no <trans-unit> elements")
+        raise HTTPException(
+            status_code=422,
+            detail=f"XLIFF file contains no <{TRANS_UNIT_ELEMENT}> elements to translate.",
+        )
+
+    limit = settings.max_trans_units_per_job
+    if units > limit:
+        logger.warning("Rejecting upload: %d trans-units exceeds limit %d", units, limit)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"XLIFF file has {units} <{TRANS_UNIT_ELEMENT}> elements; the maximum "
+                f"per job is {limit}. Split the file and upload the parts separately."
+            ),
+        )
 
 
 async def validate_upload(

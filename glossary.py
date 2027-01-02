@@ -3,10 +3,14 @@ import io
 import re
 import csv
 import html
+import string
 import logging
 import sqlite3
+import itertools
 from datetime import datetime, timezone
-from typing import Any, NamedTuple, Optional
+from typing import Any, Iterable, NamedTuple, Optional
+
+from settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +43,10 @@ class TermNotFoundError(Exception):
     """No term with that id."""
 
 
+class LimitExceededError(Exception):
+    """A configured glossary limit would be exceeded (issue #186)."""
+
+
 def _row_to_term(row: sqlite3.Row) -> Term:
     return Term(
         id=row["id"],
@@ -60,10 +68,49 @@ def _validate(source_term: str, target_term: str) -> None:
         raise InvalidTermError("Source term must not be blank")
     if not target_term or not target_term.strip():
         raise InvalidTermError("Target term must not be blank")
+    # Every enabled term joins one alternation that runs on every segment, so
+    # its length is bounded (issue #186).
+    max_length = settings.max_glossary_term_length
+    if len(source_term) > max_length or len(target_term) > max_length:
+        raise InvalidTermError(f"Terms may be at most {max_length} characters long")
     for char in FORBIDDEN_IN_SOURCE:
         if char in source_term:
             raise InvalidTermError(
                 f"Source term may not contain '{char}' — matching runs against escaped text"
+            )
+
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold(term: str) -> str:
+    """Lowercase ASCII only, exactly as SQLite's lower() does.
+
+    The bulk import keys its in-memory conflict index on this, so it agrees
+    with the SQL in _check_conflict rather than being stricter than it.
+    """
+    return term.translate(_ASCII_LOWER)
+
+
+def _raise_on_conflict(
+    candidates: Iterable[tuple],
+    target_lang: str,
+    source_term: str,
+    match_case: bool,
+    exclude_id: Optional[int] = None,
+) -> None:
+    """Apply the conflict rule to (id, source_term, match_case) rows sharing a fold."""
+    for row_id, existing_source, existing_match_case in candidates:
+        if exclude_id is not None and row_id == exclude_id:
+            continue
+        if existing_source == source_term:
+            raise DuplicateTermError(
+                f"'{source_term}' already exists for '{target_lang}'"
+            )
+        if not (match_case and existing_match_case):
+            raise DuplicateTermError(
+                f"'{source_term}' collides with existing '{existing_source}'"
+                f" for '{target_lang}'; set match case on both to keep them distinct"
             )
 
 
@@ -85,18 +132,51 @@ def _check_conflict(
         " WHERE target_lang = ? AND lower(source_term) = lower(?)",
         (target_lang, source_term),
     ).fetchall()
-    for row in rows:
-        if exclude_id is not None and row["id"] == exclude_id:
-            continue
-        if row["source_term"] == source_term:
-            raise DuplicateTermError(
-                f"'{source_term}' already exists for '{target_lang}'"
-            )
-        if not (match_case and row["match_case"]):
-            raise DuplicateTermError(
-                f"'{source_term}' collides with existing '{row['source_term']}'"
-                f" for '{target_lang}'; set match case on both to keep them distinct"
-            )
+    _raise_on_conflict(
+        ((r["id"], r["source_term"], bool(r["match_case"])) for r in rows),
+        target_lang,
+        source_term,
+        match_case,
+        exclude_id,
+    )
+
+
+def _vocabulary_full(target_lang: str) -> LimitExceededError:
+    limit = settings.max_glossary_terms
+    return LimitExceededError(
+        f"The vocabulary for '{target_lang}' is full ({limit} terms)"
+    )
+
+
+def _insert_term(
+    conn: sqlite3.Connection,
+    target_lang: str,
+    *,
+    source_term: str,
+    target_term: str,
+    match_case: bool,
+    enabled: bool,
+    note: Optional[str],
+) -> int:
+    """Insert one row without validation or commit; return its id."""
+    stamp = _now()
+    cursor = conn.execute(
+        "INSERT INTO glossary_terms"
+        " (target_lang, source_term, target_term, match_case, enabled, note,"
+        "  created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            target_lang,
+            source_term,
+            target_term,
+            int(match_case),
+            int(enabled),
+            note,
+            stamp,
+            stamp,
+        ),
+    )
+    return cursor.lastrowid
 
 
 def list_terms(
@@ -144,27 +224,24 @@ def create_term(
     """
     _validate(source_term, target_term)
     _check_conflict(conn, target_lang, source_term, match_case)
-    stamp = _now()
-    cursor = conn.execute(
-        "INSERT INTO glossary_terms"
-        " (target_lang, source_term, target_term, match_case, enabled, note,"
-        "  created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            target_lang,
-            source_term,
-            target_term,
-            int(match_case),
-            int(enabled),
-            note,
-            stamp,
-            stamp,
-        ),
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM glossary_terms WHERE target_lang = ?", (target_lang,)
+    ).fetchone()
+    if count >= settings.max_glossary_terms:
+        raise _vocabulary_full(target_lang)
+    row_id = _insert_term(
+        conn,
+        target_lang,
+        source_term=source_term,
+        target_term=target_term,
+        match_case=match_case,
+        enabled=enabled,
+        note=note,
     )
     if commit:
         conn.commit()
         invalidate_cache()
-    return get_term(conn, cursor.lastrowid)
+    return get_term(conn, row_id)
 
 
 def update_term(conn: sqlite3.Connection, term_id: int, **fields: Any) -> Term:
@@ -296,13 +373,25 @@ def substitute(compiled: CompiledGlossary, matched: str) -> Optional[str]:
     return apply_case(matched, term.target_term)
 
 
+# Markup that mask_placeholders leaves in its output: sentinel tags (the only
+# '<' left once the text is escaped), the entities html.escape produced, and an
+# escaped entity the source itself carried (&amp;quot;). None of it is literal
+# text, so terms are matched only in the runs between these spans.
+_MARKUP_PATTERN = re.compile(
+    r"<[^<>]*>|&(?:amp;)?(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"
+)
+
+
 def mask_glossary(
     text: str, compiled: CompiledGlossary, originals: list
 ) -> tuple[str, int]:
     """Replace glossary terms with sentinel tags, appending replacements.
 
-    Runs on text that mask_placeholders has already escaped and masked, so a
-    term can never match inside a placeholder. Replacements are appended to the
+    Runs on text that mask_placeholders has already escaped and masked. Terms
+    are matched only in literal text runs, never inside a sentinel tag or an
+    entity, so a term such as 'x0' or 'amp' cannot corrupt a placeholder or an
+    escaped character. Markup on either side of a run is a non-word boundary,
+    exactly as the lookarounds saw it before. Replacements are appended to the
     same `originals` list the placeholders use, continuing the index counter,
     so restore_placeholders handles both uniformly.
 
@@ -325,10 +414,32 @@ def mask_glossary(
         count += 1
         return f"<x{index}></x{index}>"
 
-    return compiled.pattern.sub(_replace, text), count
+    pieces = []
+    start = 0
+    for markup in _MARKUP_PATTERN.finditer(text):
+        pieces.append(compiled.pattern.sub(_replace, text[start:markup.start()]))
+        pieces.append(markup.group(0))
+        start = markup.end()
+    pieces.append(compiled.pattern.sub(_replace, text[start:]))
+    return "".join(pieces), count
 
 
 CSV_COLUMNS = ["source_term", "target_term", "match_case", "enabled", "note"]
+
+# Spreadsheets run a cell starting with one of these as a formula (OWASP CSV
+# injection). Export prefixes such a cell with one apostrophe; import removes it.
+# A value that already starts with apostrophes before a trigger ("'=x") is
+# prefixed too, so stripping one apostrophe on import is always exact.
+_FORMULA_LIKE = re.compile(r"'*[=+\-@\t\r]")
+_ESCAPED_FORMULA = re.compile(r"'+[=+\-@\t\r]")
+
+
+def _escape_cell(value: str) -> str:
+    return "'" + value if _FORMULA_LIKE.match(value) else value
+
+
+def _unescape_cell(value: str) -> str:
+    return value[1:] if _ESCAPED_FORMULA.match(value) else value
 
 
 def export_csv(conn: sqlite3.Connection, target_lang: Optional[str] = None) -> str:
@@ -339,11 +450,11 @@ def export_csv(conn: sqlite3.Connection, target_lang: Optional[str] = None) -> s
     for term in list_terms(conn, target_lang):
         writer.writerow(
             {
-                "source_term": term.source_term,
-                "target_term": term.target_term,
+                "source_term": _escape_cell(term.source_term),
+                "target_term": _escape_cell(term.target_term),
                 "match_case": int(term.match_case),
                 "enabled": int(term.enabled),
-                "note": term.note or "",
+                "note": _escape_cell(term.note or ""),
             }
         )
     return buffer.getvalue()
@@ -355,6 +466,19 @@ def _truthy(value: Optional[str], default: bool) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "y")
 
 
+def _conflict_index(conn: sqlite3.Connection, target_lang: str) -> dict[str, list[tuple]]:
+    """Load a language's terms once, keyed by _fold(source_term), for the bulk import."""
+    index: dict[str, list[tuple]] = {}
+    for row in conn.execute(
+        "SELECT id, source_term, match_case FROM glossary_terms WHERE target_lang = ?",
+        (target_lang,),
+    ):
+        index.setdefault(_fold(row["source_term"]), []).append(
+            (row["id"], row["source_term"], bool(row["match_case"]))
+        )
+    return index
+
+
 def import_csv(
     conn: sqlite3.Connection, content: str, target_lang: str, mode: str = "merge"
 ) -> dict:
@@ -363,13 +487,35 @@ def import_csv(
     A bad row is skipped and reported rather than failing the whole upload —
     a 200-row vocabulary should not be rejected over one typo. 'replace' runs
     inside a transaction, so a failure leaves the previous vocabulary intact.
+
+    More than max_glossary_import_rows rows rejects the whole file before
+    anything changes. Conflicts are checked against an in-memory index built
+    with one query, so the import is linear in the number of rows; a per-row
+    SQL lookup made it quadratic (issue #186).
+
+    A 'replace' that parses zero valid rows (empty file, wrong header, every
+    row invalid) is refused with ``InvalidTermError`` and rolled back: wiping
+    the whole vocabulary is never the plausible intent of such a file (#185).
+    To empty a vocabulary, delete its terms explicitly.
     """
     if mode not in ("merge", "replace"):
         raise InvalidTermError("mode must be 'merge' or 'replace'")
 
     content = content.lstrip("﻿")
     reader = csv.DictReader(io.StringIO(content))
-    rows = list(reader)
+    max_rows = settings.max_glossary_import_rows
+    try:
+        rows = list(itertools.islice(reader, max_rows + 1))
+    except csv.Error as e:
+        logger.warning("Glossary import rejected: malformed CSV at line %d (%s)", reader.line_num, e)
+        raise InvalidTermError(
+            f"Malformed CSV near line {reader.line_num}: check quoting, and that no field"
+            f" exceeds {csv.field_size_limit()} characters"
+        ) from e
+    if len(rows) > max_rows:
+        raise LimitExceededError(
+            f"CSV has more than {max_rows} rows; split it into smaller files"
+        )
 
     imported, skipped, errors = 0, 0, []
     try:
@@ -378,22 +524,40 @@ def import_csv(
                 "DELETE FROM glossary_terms WHERE target_lang = ?", (target_lang,)
             )
 
+        index = _conflict_index(conn, target_lang)
+        count = sum(len(candidates) for candidates in index.values())
+
         for number, row in enumerate(rows, start=2):
+            source_term = _unescape_cell((row.get("source_term") or "").strip())
+            target_term = _unescape_cell((row.get("target_term") or "").strip())
+            match_case = _truthy(row.get("match_case"), False)
             try:
-                create_term(
+                _validate(source_term, target_term)
+                candidates = index.setdefault(_fold(source_term), [])
+                _raise_on_conflict(candidates, target_lang, source_term, match_case)
+                if count >= settings.max_glossary_terms:
+                    raise _vocabulary_full(target_lang)
+                row_id = _insert_term(
                     conn,
                     target_lang,
-                    (row.get("source_term") or "").strip(),
-                    (row.get("target_term") or "").strip(),
-                    _truthy(row.get("match_case"), False),
-                    _truthy(row.get("enabled"), True),
-                    (row.get("note") or "").strip() or None,
-                    commit=False,
+                    source_term=source_term,
+                    target_term=target_term,
+                    match_case=match_case,
+                    enabled=_truthy(row.get("enabled"), True),
+                    note=_unescape_cell((row.get("note") or "").strip()) or None,
                 )
+                candidates.append((row_id, source_term, match_case))
+                count += 1
                 imported += 1
-            except (InvalidTermError, DuplicateTermError) as e:
+            except (InvalidTermError, DuplicateTermError, LimitExceededError) as e:
                 skipped += 1
                 errors.append(f"Row {number}: {e}")
+        if mode == "replace" and imported == 0:
+            detail = f" ({errors[0]})" if errors else ""
+            raise InvalidTermError(
+                "Refusing to replace the vocabulary: the CSV has no valid rows"
+                f"{detail}. Expected a header of {', '.join(CSV_COLUMNS)}."
+            )
         conn.commit()
     except Exception:
         conn.rollback()
