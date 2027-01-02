@@ -151,8 +151,13 @@ def job_output_path(job_id: str) -> Optional[str]:
     """
     if not translation.is_job_id(job_id):
         return None
-    job_dir = os.path.join(settings.processed_folder, job_id)
-    if not validate_path_in_directory(job_dir, settings.processed_folder):
+    # is_job_id already rules out separators and dot segments. The normalise-
+    # then-prefix check below is the form static analysis (CodeQL
+    # py/path-injection) recognises as a path guard, so it stays explicit here
+    # rather than hidden inside validate_path_in_directory.
+    base = os.path.abspath(settings.processed_folder)
+    job_dir = os.path.abspath(os.path.join(base, job_id))
+    if not job_dir.startswith(base + os.sep):
         return None
     try:
         names = sorted(os.listdir(job_dir))
