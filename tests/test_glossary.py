@@ -1,4 +1,6 @@
 """Tests for the glossary term store."""
+import csv
+import io
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
@@ -311,6 +313,77 @@ class TestMaskGlossary:
         assert count == 2
 
 
+class TestMaskGlossaryLiteralTextOnly:
+    """Terms match literal text only, never sentinel tags or entities (#189)."""
+
+    @pytest.mark.parametrize(
+        "term, text",
+        [
+            ("x0", "Hello %s"),
+            ("x0", "%s and %d"),
+            ("x1", "%s and %d"),
+            ("x1", "{a} {b} {c}"),
+            ("amp", "Tom & Jerry"),
+            ("lt", "a < b"),
+            ("gt", "a > b"),
+            ("quot", "Say &quot;hi&quot;"),
+            ("amp", "Literal &amp; entity"),
+            ("nbsp", "Keep&nbsp;together"),
+            ("x27", "It&#x27;s"),
+        ],
+    )
+    def test_markup_is_never_altered(self, conn, term, text):
+        glossary.create_term(conn, "da", term, "ZZZ")
+        result, count = _round_trip(conn, text)
+        assert result == text
+        assert count == 0
+
+    def test_term_next_to_placeholder_still_matches(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        glossary.create_term(conn, "da", "x0", "ZZZ")
+        result, count = _round_trip(conn, "Ban %s")
+        assert result == "Bloker %s"
+        assert count == 1
+
+    def test_term_touching_placeholder_still_matches(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        assert _round_trip(conn, "%sBan%d")[0] == "%sBloker%d"
+
+    def test_terms_next_to_entity_still_match(self, conn):
+        glossary.create_term(conn, "da", "Tom", "Tommy")
+        glossary.create_term(conn, "da", "Jerry", "Jerrik")
+        glossary.create_term(conn, "da", "amp", "ZZZ")
+        result, count = _round_trip(conn, "Tom & Jerry")
+        assert result == "Tommy & Jerrik"
+        assert count == 2
+
+    def test_term_touching_entity_still_matches(self, conn):
+        glossary.create_term(conn, "da", "Tom", "Tommy")
+        assert _round_trip(conn, "Tom&Jerry <Tom>")[0] == "Tommy&Jerry <Tommy>"
+
+    def test_literal_word_matching_a_sentinel_name_still_matches(self, conn):
+        glossary.create_term(conn, "da", "x0", "ZZZ")
+        result, count = _round_trip(conn, "Model X0 with %s")
+        assert result == "Model ZZZ with %s"
+        assert count == 1
+
+    def test_sentinel_indices_stay_in_sequence(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        masked, originals = mask_placeholders("%s Ban & %d Ban")
+        compiled = glossary.get_compiled(conn, "da")
+        masked, count = glossary.mask_glossary(masked, compiled, originals)
+        assert masked == "<x0></x0> <x2></x2> &amp; <x1></x1> <x3></x3>"
+        assert originals == ["%s", "%d", "Bloker", "Bloker"]
+        assert count == 2
+
+    def test_casing_and_match_case_survive_around_markup(self, conn):
+        glossary.create_term(conn, "da", "ban", "bloker")
+        glossary.create_term(conn, "da", "IT", "IT", match_case=True)
+        result, count = _round_trip(conn, "BAN %s & IT <it>")
+        assert result == "BLOKER %s & IT <it>"
+        assert count == 2
+
+
 
 class TestTranslateTextIntegration:
     """translate_text applies overrides and never drops them."""
@@ -383,3 +456,72 @@ class TestTranslateTextIntegration:
         result = await translation.translate_text("Ban", "da")
         assert result.text == "ENGINE_OUTPUT"
         assert result.terms_applied == 0
+
+
+class TestCsvFormulaEscaping:
+    """Exported cells can't run as spreadsheet formulas, and import undoes it (#190)."""
+
+    @pytest.mark.parametrize(
+        "value",
+        ['=HYPERLINK("http://evil","x")', "+45 1234", "-ing", "@user", "\tTabbed", "\rReturn"],
+    )
+    def test_formula_like_cells_are_prefixed_on_export(self, conn, value):
+        glossary.create_term(conn, "da", "Ban", value, note=value)
+        rows = list(csv.DictReader(io.StringIO(glossary.export_csv(conn, "da"))))
+        assert rows[0]["target_term"] == "'" + value
+        assert rows[0]["note"] == "'" + value
+
+    def test_source_term_is_escaped_too(self, conn):
+        glossary.create_term(conn, "da", "=cmd", "Bloker")
+        rows = list(csv.DictReader(io.StringIO(glossary.export_csv(conn, "da"))))
+        assert rows[0]["source_term"] == "'=cmd"
+
+    @pytest.mark.parametrize("value", ["Bloker", "'quoted", "don't", "a=b", "café"])
+    def test_ordinary_cells_are_untouched(self, conn, value):
+        glossary.create_term(conn, "da", "Ban", value)
+        rows = list(csv.DictReader(io.StringIO(glossary.export_csv(conn, "da"))))
+        assert rows[0]["target_term"] == value
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            '=HYPERLINK("http://evil","x")',
+            "+45 1234",
+            "-ing",
+            "@user",
+            "\tTabbed",
+            "'=already quoted",
+            "''=twice quoted",
+            "'quoted",
+            "'",
+            "Bloker",
+        ],
+    )
+    def test_export_then_import_round_trips_exactly(self, conn, value):
+        glossary.create_term(conn, "da", "Ban", value, note=value)
+        exported = glossary.export_csv(conn, "da")
+        glossary.import_csv(conn, exported, "da", mode="replace")
+        term = glossary.list_terms(conn, "da")[0]
+        assert term.target_term == value
+        assert term.note == value
+
+    def test_hand_written_formula_is_imported_verbatim(self, conn):
+        csv_text = "source_term,target_term,match_case,enabled,note\nBan,=SUM(A1),0,1,\n"
+        glossary.import_csv(conn, csv_text, "da")
+        assert glossary.list_terms(conn, "da")[0].target_term == "=SUM(A1)"
+
+
+class TestCsvMalformed:
+    """A CSV the parser can't read is a clear validation error, never a crash (#190)."""
+
+    def test_oversized_field_raises_invalid_term_error(self, conn):
+        csv_text = "source_term,target_term\n" + "x" * (csv.field_size_limit() + 1) + ",y\n"
+        with pytest.raises(glossary.InvalidTermError, match="CSV"):
+            glossary.import_csv(conn, csv_text, "da")
+
+    def test_malformed_replace_leaves_vocabulary_intact(self, conn):
+        glossary.create_term(conn, "da", "Ban", "Bloker")
+        csv_text = "source_term,target_term\n" + "x" * (csv.field_size_limit() + 1) + ",y\n"
+        with pytest.raises(glossary.InvalidTermError):
+            glossary.import_csv(conn, csv_text, "da", mode="replace")
+        assert len(glossary.list_terms(conn, "da")) == 1
