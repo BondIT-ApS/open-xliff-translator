@@ -260,12 +260,19 @@ CVEs the application never touched.
 
 ### Docker Volume Ownership
 
-Any new directory backed by a volume must be created in the Dockerfile's
-`mkdir -p` **before** `chown -R appuser:appuser /app`. Docker seeds a fresh
-named volume from the image, so a directory missing from that list arrives
-root-owned while the app runs as non-root `appuser`, and the container dies at
-startup with `sqlite3.OperationalError: unable to open database file`. This is
-invisible to the test suite — it only appears in a real container run.
+Any new directory backed by a volume must be added to **both** the Dockerfile's
+`mkdir -p` and the `chown -R appuser:appuser` that follows it, before the
+`USER appuser` switch. Docker seeds a fresh named volume from the image, so a
+directory missing from that list arrives root-owned while the app runs as
+non-root `appuser`, and the container dies at startup with
+`sqlite3.OperationalError: unable to open database file`. This is invisible to
+the test suite — it only appears in a real container run.
+
+Only those volume directories are chowned. Application code stays root-owned
+and read-only to `appuser` (#191): never go back to `chown -R appuser:appuser
+/app`, which let any file-write bug rewrite `app.py` and become code execution
+on the next restart. `data/` and `*.db*` are in `.dockerignore` so a local
+build can never bake a developer's database into the image.
 
 ### Docker Build Cache and OS Packages
 
