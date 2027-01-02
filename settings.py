@@ -45,6 +45,16 @@ class Settings(BaseSettings):
     rate_limit_storage_uri: str = "memory://"
     rate_limit_trust_forwarded_for: bool = False
 
+    # Request and work limits (issue #186). Body caps are enforced on the raw
+    # ASGI stream by body_limit.py, before any multipart parsing.
+    max_request_body_bytes: int = 64 * 1024  # any route without its own cap
+    max_glossary_import_bytes: int = 2 * 1024 * 1024
+    max_glossary_import_rows: int = 5000
+    max_glossary_terms: int = 5000  # per target language
+    max_glossary_term_length: int = 200  # characters, source and target
+    max_trans_units_per_job: int = 20000
+    max_concurrent_jobs: int = 4
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

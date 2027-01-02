@@ -329,6 +329,26 @@ stage (pip and compilers) is unaffected and stays cached.
   run it as a formula. Import strips exactly one `'` from any cell matching `'+[=+\-@\t\r]`,
   so export → import snaps back losslessly, `'=x` included.
 
+### Request and Work Limits
+
+Starlette parses a multipart body and spools the file part to disk **before**
+the route handler runs, so a size check in a handler guards nothing (#186).
+`body_limit.py` is a pure-ASGI middleware, registered innermost in `app.py`,
+that caps the raw stream first: 413 on a declared `Content-Length` over the cap,
+and 413 once the streamed byte count passes it (chunked or understated bodies).
+`/upload` and `/api/glossary/import` get their file cap plus
+`MULTIPART_OVERHEAD_BYTES`; every other route gets `max_request_body_bytes`.
+The handler checks in `validation.py` remain as an exact check on the file part.
+
+All limits live in `settings.py` (env-overridable): `max_request_body_bytes`
+(64 KiB), `max_glossary_import_bytes` (2 MiB), `max_glossary_import_rows`
+(5000, over → 413, nothing changed), `max_glossary_terms` (5000 per language),
+`max_glossary_term_length` (200), `max_trans_units_per_job` (20000, over → 422)
+and `max_concurrent_jobs` (4, full → 429 with `Retry-After`). A route with a
+bigger body needs its own rule in `body_limit.limit_for`. The CSV import checks
+conflicts against an in-memory index keyed like SQLite's ASCII-only `lower()`;
+keep it linear — a per-row SQL lookup made 5000 rows take 2.5 s.
+
 ### Placeholder Masking
 
 Placeholders are the studs that let a translated string click back onto the code that

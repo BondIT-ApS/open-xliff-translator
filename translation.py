@@ -36,6 +36,44 @@ def finish_job(job_id: str, status: str) -> None:
     job["finished_at"] = time.time()
 
 
+# Statuses that still hold a job slot (issue #186).
+ACTIVE_JOB_STATUSES = frozenset({"pending", "running", "cancelling"})
+
+# How long a caller turned away by the job cap is told to wait.
+JOB_CAPACITY_RETRY_AFTER_SECONDS = 30
+
+
+def active_job_count() -> int:
+    """
+    Count jobs still holding a slot.
+
+    A finished task never does, whatever its status says: a job cancelled
+    before its coroutine ever ran is left at "cancelling" for good, and must
+    not keep a slot forever.
+    """
+    count = 0
+    for job in jobs.values():
+        task = job.get("task")
+        if job.get("status") in ACTIVE_JOB_STATUSES and not (task is not None and task.done()):
+            count += 1
+    return count
+
+
+def ensure_job_capacity() -> None:
+    """Raise 429 when ``max_concurrent_jobs`` jobs are already running."""
+    limit = settings.max_concurrent_jobs
+    if active_job_count() >= limit:
+        logger.warning("Rejecting upload: %d translation jobs already running", limit)
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Too many translation jobs are running (limit {limit}). "
+                "Try again when one has finished."
+            ),
+            headers={"Retry-After": str(JOB_CAPACITY_RETRY_AFTER_SECONDS)},
+        )
+
+
 async def startup_http_client() -> None:
     """Create the shared httpx client. Called from the FastAPI lifespan."""
     global http_client  # pylint: disable=global-statement
