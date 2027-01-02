@@ -306,7 +306,9 @@ the engine from ever seeing a placeholder:
    treats the sentinels as inline markup to carry across untouched instead of as words
    to translate, reorder, or reformat.
 3. **Restore**: `restore_placeholders()` puts each original literal back by index and
-   unescapes the result.
+   unescapes the result — in **one** `re.sub` pass whose callback looks the index up in
+   `originals`. Never go back to one regex per placeholder: that was quadratic and let a
+   placeholder-only segment block the event loop for minutes (#184).
 
 Recognised placeholder formats (most specific pattern wins): `%%`, positional printf
 (`%1$s`, `%2$d`), plain printf (`%s`, `%d`, `%.2f`, `%02d`, `%@`, `%n`), double-brace
@@ -315,6 +317,14 @@ Recognised placeholder formats (most specific pattern wins): `%%`, positional pr
 Restoration is deliberately forgiving about what comes back: it tolerates self-closing
 tags (`<x0/>`), explicit pairs, re-casing, and stray whitespace. Any sentinel tag that
 can't be mapped is stripped defensively, so a mangled tag never leaks into the output.
+
+Every segment is size-checked right after placeholder masking, before the glossary,
+the engine or restoration touch it: over
+`MAX_SEGMENT_CHARS` (default 50,000) or `MAX_PLACEHOLDERS_PER_SEGMENT` (default 1,000)
+`translate_text()` raises a 413 and the job fails with an error naming the cap — a
+loud failure beats a silently untranslated brick. The job loop also yields
+(`await asyncio.sleep(0)`) before each unit, since placeholder-only segments never
+await the engine.
 
 `has_translatable_text()` guards the round trip — once the sentinels are removed, a
 string needs a run of at least two letters to be worth sending. This keeps
@@ -363,6 +373,13 @@ When creating/updating `<target>` elements:
    - Builds multi-platform image using Docker Buildx
    - Tags with `latest` and version-date format (e.g., `v1.0.0-20250125`)
    - Pushes to Docker Hub: `maboni82/open-xliff-translator`
+   - Also runs weekly on a schedule (Sundays 22:40 UTC) to pick up Debian security
+     updates. **Scheduled and manual runs always build** — only `push` consults
+     the `HEAD~1..HEAD` diff. The weekly rebuild used to skip whenever the last
+     commit touched no backend files, so OS fixes only shipped alongside code.
+   - Trivy scans the pushed image **by digest** in its own `image-scan` job, which
+     holds no Docker Hub secret and only `contents: read` + `security-events:
+     write`. Third-party scanner code never shares a job with publish credentials.
 
 2. **LEGO Quality Gate - PR Validation** (`.github/workflows/pr-quality-gate.yml`)
    - Triggers on pull requests to `main` (opened, synchronize, reopened)
@@ -370,7 +387,9 @@ When creating/updating `<target>` elements:
      - **Discover LEGO Building Plan**: detects which areas changed (backend, frontend,
        workflows), tallies change statistics, and posts a LEGO-themed PR comment
      - **Lint Backend**: Pylint on every root module via `.pylintrc` (non-blocking, uses `|| true`)
-     - **Lint Workflows**: actionlint across `.github/workflows/`
+     - **Lint Workflows**: actionlint across `.github/workflows/`, installed from a
+       pinned release tarball verified against its SHA-256 (never `curl | bash`
+       from a branch)
      - **Backend Quality**: `pytest` with coverage, uploads to CodeCov, then Bandit and
        Safety CLI security scans (Safety results uploaded as artifacts)
      - **CodeQL Security Analysis**: security scanning for Python and JavaScript/TypeScript
@@ -391,6 +410,21 @@ When creating/updating `<target>` elements:
      Node via `npm audit`; freshness via `pip list --outdated` / `npm outdated`
    - Opens or updates a single GitHub issue in place rather than flooding the inbox,
      and auto-closes the previous week's issue once a scan comes back fully clean
+
+### Supply-Chain Pinning
+
+Every brick in the pipeline is a known brick:
+
+- **Every `uses:` is pinned to a full 40-character commit SHA**, first-party
+  `actions/*` included, with the exact version as a trailing comment
+  (`actions/checkout@<sha> # v6.1.0`). Tags are mutable; a SHA is not. Resolve a
+  new pin read-only with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and
+  dereference annotated tags to the commit they point at.
+- **Scanner tooling is version-pinned** (`safety==…`, `pip-audit==…`, actionlint
+  version + SHA-256). Bump pins deliberately, in their own PR.
+- Dependabot's `github-actions` ecosystem stays in security-updates-only mode
+  (`open-pull-requests-limit: 0`), like pip and docker; it understands SHA pins
+  and rewrites the version comment when it does open a security PR.
 
 ## Git Commit and PR Conventions
 
