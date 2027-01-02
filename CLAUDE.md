@@ -299,7 +299,9 @@ the engine from ever seeing a placeholder:
    treats the sentinels as inline markup to carry across untouched instead of as words
    to translate, reorder, or reformat.
 3. **Restore**: `restore_placeholders()` puts each original literal back by index and
-   unescapes the result.
+   unescapes the result — in **one** `re.sub` pass whose callback looks the index up in
+   `originals`. Never go back to one regex per placeholder: that was quadratic and let a
+   placeholder-only segment block the event loop for minutes (#184).
 
 Recognised placeholder formats (most specific pattern wins): `%%`, positional printf
 (`%1$s`, `%2$d`), plain printf (`%s`, `%d`, `%.2f`, `%02d`, `%@`, `%n`), double-brace
@@ -308,6 +310,14 @@ Recognised placeholder formats (most specific pattern wins): `%%`, positional pr
 Restoration is deliberately forgiving about what comes back: it tolerates self-closing
 tags (`<x0/>`), explicit pairs, re-casing, and stray whitespace. Any sentinel tag that
 can't be mapped is stripped defensively, so a mangled tag never leaks into the output.
+
+Every segment is size-checked right after placeholder masking, before the glossary,
+the engine or restoration touch it: over
+`MAX_SEGMENT_CHARS` (default 50,000) or `MAX_PLACEHOLDERS_PER_SEGMENT` (default 1,000)
+`translate_text()` raises a 413 and the job fails with an error naming the cap — a
+loud failure beats a silently untranslated brick. The job loop also yields
+(`await asyncio.sleep(0)`) before each unit, since placeholder-only segments never
+await the engine.
 
 `has_translatable_text()` guards the round trip — once the sentinels are removed, a
 string needs a run of at least two letters to be worth sending. This keeps
