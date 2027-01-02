@@ -242,6 +242,27 @@ exactly as it does the lowercase forms.
 `/docs` and `/redoc` get a separately scoped policy, matched by exact path so it
 can never reach an application response.
 
+### Cross-Site Request Guard
+
+`CrossSiteRequestGuardMiddleware` (`middleware.py`, #185) answers `403` to any
+unsafe method (everything but `GET`/`HEAD`/`OPTIONS`) that a browser sends on
+another site's behalf — a plain cross-site `multipart/form-data` POST once
+could replace the whole vocabulary. The studs it checks, in order:
+
+- `Sec-Fetch-Site`, when present, is authoritative: only `same-origin` and
+  `none` pass. `same-site` is **refused** on purpose — it is a sibling origin
+  on the same registrable domain, not this app.
+- Otherwise an `Origin` must match the `Host` header on hostname and effective
+  port (scheme comes from `Origin`, so TLS termination at Caddy still matches).
+  `Origin: null` never matches.
+- No header at all (curl, scripts, `TestClient`) is allowed.
+
+It relies on the reverse proxy preserving `Host` (Caddy does by default). It is
+the reason the "no CSRF needed" note from #147 no longer applies: #28 added a
+session cookie and #142 added mutating endpoints. Relatedly, a glossary
+`mode=replace` import that parses zero valid rows is refused with `422` and
+rolled back — an empty or mis-headed CSV never wipes the vocabulary.
+
 ### Runtime vs Development Dependencies
 
 `requirements.txt` is **runtime only** — it is exactly what the Docker image
